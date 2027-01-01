@@ -1,0 +1,6 @@
+{
+  "name": "ChronoLog Attendance Tracker",
+  "description": "Personal attendance tracking system with overnight shift detection, overtime and undertime calculations, payroll cutoff reports, and CFS portal integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
