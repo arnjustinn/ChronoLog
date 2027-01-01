@@ -5,6 +5,7 @@ import {
   Cpu,
   CloudDownload,
   FileBarChart2,
+  FileCheck2,
   CalendarDays,
   Settings,
   UserCircle,
@@ -25,6 +26,7 @@ export type PageId =
   | 'processor'
   | 'cfs'
   | 'reports'
+  | 'ot-forms'
   | 'calendar'
   | 'settings'
   | 'account';
@@ -48,6 +50,7 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard
   { id: 'processor', label: 'Attendance Processor', icon: Cpu },
   { id: 'cfs', label: 'CFS Integration', icon: CloudDownload },
   { id: 'reports', label: 'Cutoff Reports', icon: FileBarChart2 },
+  { id: 'ot-forms', label: 'OT Forms', icon: FileCheck2 },
   { id: 'calendar', label: 'Calendar', icon: CalendarDays },
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'account', label: 'My Account', icon: UserCircle },
@@ -59,6 +62,7 @@ const PAGE_TITLES: Record<PageId, string> = {
   processor: 'Attendance Processor',
   cfs: 'CFS Integration',
   reports: 'Cutoff Reports',
+  'ot-forms': 'OT Forms',
   calendar: 'Attendance Calendar',
   settings: 'Settings',
   account: 'My Account',

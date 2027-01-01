@@ -59,6 +59,12 @@ import {
   getImportsStorageDir,
   retrieveCfsAttendance,
 } from './src/server/cfsService.ts';
+import {
+  buildOtFormFilename,
+  evaluateOtFormRows,
+  getFilingDateAfterCutoff,
+} from './src/shared/otFormEngine.ts';
+import { buildOtFormWorkbook, DEFAULT_SUPERVISOR_NAME } from './src/server/otFormExcel.ts';
 
 const ALLOWED_EXTENSIONS = new Set(['.xlsx', '.csv']);
 const upload = multer({
@@ -1505,6 +1511,146 @@ async function startServer() {
     } catch (error: unknown) {
       console.error('GET /api/cutoffs/export-excel failed:', error);
       res.status(500).json({ error: 'Unable to export Excel report.' });
+    }
+  });
+
+  // OT Forms & Rest Day OT Form Preview
+  app.get('/api/ot-forms/preview', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const startDate = typeof req.query.startDate === 'string' ? req.query.startDate.trim() : '';
+      const endDate = typeof req.query.endDate === 'string' ? req.query.endDate.trim() : '';
+
+      if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate) || startDate > endDate) {
+        res.status(400).json({ error: 'Provide a valid Start Date and End Date (Start <= End).' });
+        return;
+      }
+
+      const schedule = await getUserScheduleConfig(user.id);
+      const records = await listAttendanceRecords({
+        userId: user.id,
+        startDate,
+        endDate,
+        sortDir: 'asc',
+      });
+
+      const evaluation = evaluateOtFormRows(records, schedule);
+      res.json({
+        startDate,
+        endDate,
+        evaluation,
+      });
+    } catch (error: unknown) {
+      console.error('GET /api/ot-forms/preview failed:', error);
+      res.status(500).json({ error: 'Unable to evaluate overtime forms for this range.' });
+    }
+  });
+
+  // OT Forms & Rest Day OT Form Excel Export (.xlsx)
+  app.post('/api/ot-forms/export', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const { kind, startDate, endDate, cutoffLabel, selectedRecordIds, metadata } = req.body ?? {};
+
+      if (kind !== 'ot' && kind !== 'rdot') {
+        res.status(400).json({ error: 'Form type must be "ot" or "rdot".' });
+        return;
+      }
+      if (
+        typeof startDate !== 'string' ||
+        typeof endDate !== 'string' ||
+        !DATE_RE.test(startDate) ||
+        !DATE_RE.test(endDate) ||
+        startDate > endDate
+      ) {
+        res.status(400).json({ error: 'Provide a valid Start Date and End Date.' });
+        return;
+      }
+
+      const schedule = await getUserScheduleConfig(user.id);
+      const records = await listAttendanceRecords({
+        userId: user.id,
+        startDate,
+        endDate,
+        sortDir: 'asc',
+      });
+
+      const evaluation = evaluateOtFormRows(records, schedule);
+      const idFilter =
+        Array.isArray(selectedRecordIds) && selectedRecordIds.length > 0
+          ? new Set(selectedRecordIds.map((v: unknown) => Number(v)).filter(Number.isInteger))
+          : null;
+
+      const qualifyingRows = evaluation.rows.filter((row) => {
+        const matchesKind = kind === 'ot' ? row.qualifiesForOtForm : row.qualifiesForRdotForm;
+        if (!matchesKind) return false;
+        if (idFilter && !idFilter.has(row.id)) return false;
+        return true;
+      });
+
+      if (qualifyingRows.length === 0) {
+        res.status(400).json({
+          error:
+            kind === 'ot'
+              ? 'No qualifying regular overtime shifts found for the selected period.'
+              : 'No qualifying rest-day attendance shifts found for the selected period.',
+        });
+        return;
+      }
+
+      const defaultDateFiled = getFilingDateAfterCutoff(endDate);
+      const rawDateFiled =
+        typeof metadata?.dateFiled === 'string' && DATE_RE.test(metadata.dateFiled)
+          ? metadata.dateFiled
+          : defaultDateFiled;
+
+      const meta = {
+        employeeName:
+          typeof metadata?.employeeName === 'string' && metadata.employeeName.trim()
+            ? metadata.employeeName.trim().slice(0, 100)
+            : user.displayName || user.username,
+        position:
+          typeof metadata?.position === 'string'
+            ? metadata.position.trim().slice(0, 100)
+            : '',
+        dateFiled: rawDateFiled,
+        supervisorName: DEFAULT_SUPERVISOR_NAME,
+        otPurpose: 'Need AM Support',
+        rdotPurpose:
+          typeof metadata?.rdotPurpose === 'string' && metadata.rdotPurpose.trim()
+            ? metadata.rdotPurpose.trim().slice(0, 200)
+            : 'Due to understaff',
+        actualJobDone:
+          typeof metadata?.actualJobDone === 'string'
+            ? metadata.actualJobDone.trim().slice(0, 240)
+            : '',
+      };
+
+      const safeCutoffLabel =
+        typeof cutoffLabel === 'string' && cutoffLabel.trim()
+          ? cutoffLabel.trim().slice(0, 80)
+          : `${startDate} to ${endDate}`;
+
+      const buffer = await buildOtFormWorkbook({
+        kind,
+        rows: qualifyingRows,
+        meta,
+        cutoffLabel: safeCutoffLabel,
+        startDate,
+        endDate,
+      });
+
+      const fileName = buildOtFormFilename(kind, startDate, endDate);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('X-Export-Filename', fileName);
+      res.send(buffer);
+    } catch (error: unknown) {
+      console.error('POST /api/ot-forms/export failed:', error);
+      res.status(500).json({ error: 'Unable to generate Excel OT form.' });
     }
   });
 

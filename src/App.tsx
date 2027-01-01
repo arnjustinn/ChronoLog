@@ -12,6 +12,7 @@ import {
 import { AttendanceRecordsView } from './components/AttendanceRecordsView';
 import { CfsIntegrationView } from './components/CfsIntegrationView';
 import { CutoffReportsView } from './components/CutoffReportsView';
+import { OtFormsView } from './components/OtFormsView';
 import { CalendarView } from './components/CalendarView';
 import { SettingsView } from './components/SettingsView';
 import { AccountView } from './components/AccountView';
@@ -227,6 +228,15 @@ export default function App() {
         <CutoffReportsView
           firstCutoffEnd={bundle.settings.firstCutoffEnd}
           username={bundle.user.displayName || bundle.user.username}
+          refreshKey={refreshKey}
+        />
+      )}
+
+      {activePage === 'ot-forms' && (
+        <OtFormsView
+          firstCutoffEnd={bundle.settings.firstCutoffEnd}
+          defaultEmployeeName={bundle.user.displayName || bundle.user.username}
+          schedule={bundle.schedule}
           refreshKey={refreshKey}
         />
       )}

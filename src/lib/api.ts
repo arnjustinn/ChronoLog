@@ -1,5 +1,9 @@
 import { authFetch } from './firebase';
 import type { CalculatedAttendance, CutoffDescriptor, WorkScheduleConfig } from '../shared/attendanceEngine';
+import {
+  buildOtFormFilename,
+  type OtFormsEvaluationResult,
+} from '../shared/otFormEngine';
 
 export interface UserAccount {
   id: number;
@@ -437,4 +441,51 @@ export const api = {
         record: AttendanceRecord | null;
       }>;
     }>(await authFetch(`/api/calendar?year=${year}&month=${month}`)),
+
+  getOtFormsPreview: async (params: { startDate: string; endDate: string }) => {
+    const q = new URLSearchParams({
+      startDate: params.startDate,
+      endDate: params.endDate,
+    });
+    return parseJson<{
+      startDate: string;
+      endDate: string;
+      evaluation: OtFormsEvaluationResult;
+    }>(await authFetch(`/api/ot-forms/preview?${q.toString()}`));
+  },
+
+  exportOtFormExcel: async (payload: {
+    kind: 'ot' | 'rdot';
+    startDate: string;
+    endDate: string;
+    cutoffLabel?: string;
+    selectedRecordIds?: number[];
+    metadata: {
+      employeeName: string;
+      position: string;
+      dateFiled: string;
+      supervisorName: string;
+      otPurpose: string;
+      rdotPurpose: string;
+      actualJobDone: string;
+    };
+  }) => {
+    const res = await authFetch('/api/ot-forms/export', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        typeof errBody?.error === 'string'
+          ? errBody.error
+          : `Failed to export ${payload.kind === 'ot' ? 'Overtime' : 'Rest Day OT'} Form.`,
+      );
+    }
+    const blob = await res.blob();
+    const fallbackName = buildOtFormFilename(payload.kind, payload.startDate, payload.endDate);
+    const headerName = res.headers.get('X-Export-Filename') || fallbackName;
+    triggerBlobDownload(blob, headerName);
+    return headerName;
+  },
 };
