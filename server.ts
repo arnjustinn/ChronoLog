@@ -1081,8 +1081,8 @@ async function startServer() {
         typeof req.body?.cfsPassword === 'string' ? req.body.cfsPassword : '';
       const bioId = typeof req.body?.bioId === 'string' ? req.body.bioId.trim() : '';
 
-      if (!bioId || bioId.length > 40) {
-        res.status(400).json({ error: 'Bio ID is required (max 40 characters).' });
+      if (bioId.length > 40) {
+        res.status(400).json({ error: 'Bio ID must be 40 characters or fewer.' });
         return;
       }
 
@@ -1092,7 +1092,7 @@ async function startServer() {
         .where(eq(cfsCredentials.userId, user.id));
 
       if (!existing && (!cfsUsername || !cfsPassword)) {
-        res.status(400).json({ error: 'CFS Username, CFS Password, and Bio ID are required.' });
+        res.status(400).json({ error: 'CFS Username and CFS Password are required.' });
         return;
       }
 

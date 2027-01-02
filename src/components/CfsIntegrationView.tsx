@@ -26,7 +26,6 @@ export function CfsIntegrationView({
 }: CfsIntegrationViewProps) {
   const [cfsUsername, setCfsUsername] = useState('');
   const [cfsPassword, setCfsPassword] = useState('');
-  const [bioId, setBioId] = useState(cfs.bioId || '');
 
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -34,10 +33,6 @@ export function CfsIntegrationView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [imports, setImports] = useState<ImportHistoryItem[]>([]);
-
-  useEffect(() => {
-    setBioId(cfs.bioId || '');
-  }, [cfs.bioId]);
 
   const loadHistory = async () => {
     try {
@@ -55,12 +50,8 @@ export function CfsIntegrationView({
   const handleSaveCredentials = async () => {
     setError(null);
     setNotice(null);
-    if (!bioId.trim()) {
-      setError('Bio ID is required.');
-      return;
-    }
     if (!cfs.connected && (!cfsUsername.trim() || !cfsPassword)) {
-      setError('CFS Username, CFS Password, and Bio ID are required.');
+      setError('CFS Username and CFS Password are required.');
       return;
     }
 
@@ -69,7 +60,7 @@ export function CfsIntegrationView({
       const res = await api.saveCfsCredentials({
         cfsUsername: cfsUsername.trim(),
         cfsPassword,
-        bioId: bioId.trim(),
+        bioId: '',
       });
       onCfsUpdated(res.cfs);
       setCfsUsername('');
@@ -110,7 +101,6 @@ export function CfsIntegrationView({
     try {
       const res = await api.disconnectCfs();
       onCfsUpdated(res.cfs);
-      setBioId('');
       setCfsUsername('');
       setCfsPassword('');
       setConfirmDisconnect(false);
@@ -217,18 +207,6 @@ export function CfsIntegrationView({
               />
             </label>
 
-            <label className="block space-y-1.5">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Default Bio ID
-              </span>
-              <input
-                type="text"
-                value={bioId}
-                onChange={(e) => setBioId(e.target.value)}
-                placeholder="e.g., 1042"
-                className="w-full px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono"
-              />
-            </label>
           </div>
 
           <div className="flex flex-wrap items-center gap-3 pt-2">
@@ -320,9 +298,9 @@ export function CfsIntegrationView({
               </dd>
             </div>
             <div className="py-2.5 flex items-center justify-between gap-4">
-              <dt className="text-slate-500 dark:text-slate-400">Saved Bio ID</dt>
-              <dd className="font-mono text-xs text-slate-900 dark:text-slate-100">
-                {cfs.bioId || '—'}
+              <dt className="text-slate-500 dark:text-slate-400">Bio ID Input</dt>
+              <dd className="text-xs text-slate-700 dark:text-slate-300">
+                Entered manually on import
               </dd>
             </div>
             <div className="py-2.5 flex items-center justify-between gap-4">

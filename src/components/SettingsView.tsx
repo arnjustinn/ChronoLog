@@ -455,7 +455,7 @@ export function SettingsView({
               CFS Integration
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Status: {cfs.connected ? `${cfs.connectionStatus} (Bio ${cfs.bioId})` : 'Disconnected'}
+              Status: {cfs.connected ? cfs.connectionStatus : 'Disconnected'}
             </p>
           </div>
           <button

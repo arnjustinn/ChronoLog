@@ -83,9 +83,6 @@ export function AuthGate() {
           </div>
         </div>
 
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          Timezone: Asia/Manila · Default schedule 10:30 AM – 9:00 PM · 1h unpaid lunch
-        </p>
       </div>
 
       <div className="lg:col-span-5 flex items-center justify-center p-8 sm:p-14">
@@ -130,10 +127,6 @@ export function AuthGate() {
           </div>
 
           <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            <p>
-              First-time sign-in automatically initializes your personal schedule (10:30 AM – 9:00 PM)
-              and cutoff configuration.
-            </p>
             <p>
               Your CFS portal login (<span className="font-mono">r2groupcfs.ph</span>) is configured
               separately inside the CFS Integration page after signing in.

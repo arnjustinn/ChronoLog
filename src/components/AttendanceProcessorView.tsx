@@ -69,8 +69,8 @@ export function AttendanceProcessorView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
 
-  // CFS fetch state
-  const [cfsBioId, setCfsBioId] = useState(cfs.bioId || '');
+  // CFS fetch state (Bio ID is entered manually each time)
+  const [cfsBioId, setCfsBioId] = useState('');
   const [cfsStartDate, setCfsStartDate] = useState(() => `${today.slice(0, 8)}01`);
   const [cfsEndDate, setCfsEndDate] = useState(today);
   const [cfsProgress, setCfsProgress] = useState<string | null>(null);
