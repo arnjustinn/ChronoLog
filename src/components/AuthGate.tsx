@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Clock, ShieldCheck, FileSpreadsheet, CalendarRange, ArrowRight } from 'lucide-react';
 import { signInWithGoogle, signInWithGooglePopup } from '../lib/firebase';
 
-export function AuthGate() {
+export function AuthGate({ onOpenAdminPortal }: { onOpenAdminPortal?: () => void }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -126,11 +126,20 @@ export function AuthGate() {
             </button>
           </div>
 
-          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
             <p>
               Your CFS portal login (<span className="font-mono">r2groupcfs.ph</span>) is configured
               separately inside the CFS Integration page after signing in.
             </p>
+            {onOpenAdminPortal && (
+              <button
+                type="button"
+                onClick={onOpenAdminPortal}
+                className="text-teal-700 dark:text-teal-400 hover:underline underline-offset-2 font-medium cursor-pointer"
+              >
+                Administrator sign-in (/admin)
+              </button>
+            )}
           </div>
         </div>
       </div>

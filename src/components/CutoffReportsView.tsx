@@ -10,10 +10,12 @@ import {
   Calendar,
   CheckCircle2,
   X,
+  Lock,
 } from 'lucide-react';
 import {
   api,
   type AttendanceRecord,
+  type CutoffLockStatus,
   type CutoffSummaryMetrics,
 } from '../lib/api';
 import {
@@ -41,6 +43,7 @@ export function CutoffReportsView({
 }: CutoffReportsViewProps) {
   const initialCutoff = getCutoffForDate(getTodayManilaDate(), firstCutoffEnd);
   const [selectedCutoff, setSelectedCutoff] = useState<CutoffDescriptor>(initialCutoff);
+  const [lockStatus, setLockStatus] = useState<CutoffLockStatus | null>(null);
   const [summary, setSummary] = useState<CutoffSummaryMetrics | null>(null);
   const [records, setRecords] = useState<AttendanceRecord[]>([]);
   const [compareCutoff, setCompareCutoff] = useState<CutoffDescriptor | null>(null);
@@ -63,6 +66,7 @@ export function CutoffReportsView({
         half: target.half,
       });
       setSelectedCutoff(res.cutoff);
+      setLockStatus(res.lockStatus);
       setSummary(res.summary);
       setRecords(res.records);
       setCompareCutoff(res.compareCutoff);
@@ -290,9 +294,17 @@ export function CutoffReportsView({
             <ChevronLeft className="w-4 h-4" />
           </button>
           <div className="px-2">
-            <p className="font-display text-base font-bold text-slate-900 dark:text-white">
-              {selectedCutoff.label}
-            </p>
+            <div className="flex items-center gap-2">
+              <p className="font-display text-base font-bold text-slate-900 dark:text-white">
+                {selectedCutoff.label}
+              </p>
+              {lockStatus?.isLocked && (
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 dark:text-amber-400">
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>Finalized &amp; Locked</span>
+                </span>
+              )}
+            </div>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {selectedCutoff.half === 1
                 ? `First Cutoff (1st–${firstCutoffEnd}th)`
@@ -300,6 +312,7 @@ export function CutoffReportsView({
               {' · '}
               <span className="font-mono">{selectedCutoff.startDate}</span> to{' '}
               <span className="font-mono">{selectedCutoff.endDate}</span>
+              {lockStatus?.isLocked && lockStatus.lockReason ? ` · ${lockStatus.lockReason}` : ''}
             </p>
           </div>
           <button

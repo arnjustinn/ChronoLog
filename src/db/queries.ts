@@ -1,7 +1,9 @@
-import { and, asc, desc, eq, gte, inArray, lte } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, inArray, lte } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
+  adminAuditLogs,
   attendanceRecords,
+  attendanceRevisions,
   cfsCredentials,
   cutoffPeriods,
   importHistory,
@@ -14,43 +16,292 @@ import {
   calculateAttendanceMetrics,
   DEFAULT_WORK_SCHEDULE,
   getCutoffForDate,
+  parseDailySchedules,
   parseRestDaysString,
   type CalculatedAttendance,
   type WorkScheduleConfig,
 } from '../shared/attendanceEngine.ts';
 
+const INITIAL_ADMIN_EMAIL = 'arnjustinn@gmail.com';
+
+export class CutoffLockedError extends Error {
+  statusCode = 423;
+  cutoffId: number;
+  cutoffLabel: string;
+
+  constructor(cutoffId: number, cutoffLabel: string) {
+    super(
+      `Payroll cutoff "${cutoffLabel}" is finalized and locked. An administrator must unlock it with a recorded reason before changes can be made.`,
+    );
+    this.name = 'CutoffLockedError';
+    this.cutoffId = cutoffId;
+    this.cutoffLabel = cutoffLabel;
+  }
+}
+
+export interface RevisionActor {
+  id: number | null;
+  email: string;
+  role: 'user' | 'admin' | 'system';
+}
+
+export function serializeAttendanceSnapshot(
+  rec: typeof attendanceRecords.$inferSelect | null | undefined,
+): Record<string, unknown> | null {
+  if (!rec) return null;
+  return {
+    id: rec.id,
+    cutoffPeriodId: rec.cutoffPeriodId,
+    workDate: rec.workDate,
+    timeIn: rec.timeIn,
+    timeOut: rec.timeOut,
+    scheduledTimeIn: rec.scheduledTimeIn,
+    scheduledTimeOut: rec.scheduledTimeOut,
+    isOvernight: rec.isOvernight,
+    isRestDay: rec.isRestDay,
+    workingMinutes: rec.workingMinutes,
+    regularMinutes: rec.regularMinutes,
+    validOvertimeMinutes: rec.validOvertimeMinutes,
+    beforeScheduleOtMinutes: rec.beforeScheduleOtMinutes,
+    afterScheduleOtMinutes: rec.afterScheduleOtMinutes,
+    restDayMinutes: rec.restDayMinutes,
+    invalidOvertimeMinutes: rec.invalidOvertimeMinutes,
+    undertimeMinutes: rec.undertimeMinutes,
+    earlyOutMinutes: rec.earlyOutMinutes,
+    lateMinutes: rec.lateMinutes,
+    status: rec.status,
+    source: rec.source,
+    notes: rec.notes,
+  };
+}
+
+export async function recordAttendanceRevision(
+  entry: {
+    attendanceRecordId: number | null;
+    targetUserId: number;
+    workDate: string;
+    action:
+      | 'created'
+      | 'updated'
+      | 'deleted'
+      | 'recalculated'
+      | 'admin_updated'
+      | 'admin_deleted'
+      | 'restored';
+    actor: RevisionActor;
+    previousValues?: Record<string, unknown> | null;
+    newValues?: Record<string, unknown> | null;
+    reason?: string | null;
+  },
+  tx: Pick<typeof db, 'insert'> = db,
+) {
+  await tx.insert(attendanceRevisions).values({
+    attendanceRecordId: entry.attendanceRecordId,
+    targetUserId: entry.targetUserId,
+    workDate: entry.workDate,
+    action: entry.action,
+    actorUserId: entry.actor.id,
+    actorEmail: entry.actor.email,
+    actorRole: entry.actor.role,
+    previousValues: entry.previousValues ? JSON.stringify(entry.previousValues) : null,
+    newValues: entry.newValues ? JSON.stringify(entry.newValues) : null,
+    reason: entry.reason?.trim() || null,
+  });
+}
+
+export async function getLockedCutoffForDate(
+  userId: number,
+  workDate: string,
+  existingCutoffPeriodId?: number | null,
+  tx: Pick<typeof db, 'select'> = db,
+) {
+  if (existingCutoffPeriodId) {
+    const [byId] = await tx
+      .select()
+      .from(cutoffPeriods)
+      .where(
+        and(
+          eq(cutoffPeriods.id, existingCutoffPeriodId),
+          eq(cutoffPeriods.userId, userId),
+          eq(cutoffPeriods.isLocked, true),
+        ),
+      );
+    if (byId) return byId;
+  }
+
+  const [byRange] = await tx
+    .select()
+    .from(cutoffPeriods)
+    .where(
+      and(
+        eq(cutoffPeriods.userId, userId),
+        eq(cutoffPeriods.isLocked, true),
+        lte(cutoffPeriods.startDate, workDate),
+        gte(cutoffPeriods.endDate, workDate),
+      ),
+    );
+  return byRange ?? null;
+}
+
+export async function assertNotInLockedCutoff(
+  userId: number,
+  workDate: string,
+  existingCutoffPeriodId?: number | null,
+  tx: Pick<typeof db, 'select'> = db,
+): Promise<void> {
+  const locked = await getLockedCutoffForDate(userId, workDate, existingCutoffPeriodId, tx);
+  if (locked) {
+    throw new CutoffLockedError(locked.id, locked.label);
+  }
+}
+
+export async function getUserLockedCutoffPeriods(userId: number) {
+  return db
+    .select()
+    .from(cutoffPeriods)
+    .where(and(eq(cutoffPeriods.userId, userId), eq(cutoffPeriods.isLocked, true)));
+}
+
+export async function getCutoffLockStatus(
+  userId: number,
+  year: number,
+  month: number,
+  half: 1 | 2,
+) {
+  const [row] = await db
+    .select()
+    .from(cutoffPeriods)
+    .where(
+      and(
+        eq(cutoffPeriods.userId, userId),
+        eq(cutoffPeriods.year, year),
+        eq(cutoffPeriods.month, month),
+        eq(cutoffPeriods.half, half),
+      ),
+    );
+  if (!row) {
+    return {
+      cutoffPeriodId: null,
+      isLocked: false,
+      lockedAt: null,
+      lockReason: null,
+      unlockedAt: null,
+      unlockReason: null,
+    };
+  }
+  return {
+    cutoffPeriodId: row.id,
+    isLocked: row.isLocked,
+    lockedAt: row.lockedAt,
+    lockReason: row.lockReason,
+    unlockedAt: row.unlockedAt,
+    unlockReason: row.unlockReason,
+  };
+}
+
+export function isBootstrapAdminEmail(email: string): boolean {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === INITIAL_ADMIN_EMAIL) return true;
+  const envList = (process.env['ADMIN_EMAILS'] ?? '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  return envList.includes(normalized);
+}
+
+const initializedDefaultsUserIds = new Set<number>();
+const LAST_LOGIN_THROTTLE_MS = 5 * 60 * 1000;
+
 export async function getOrCreateUser(uid: string, email: string, displayName?: string) {
   try {
-    const defaultUsername = email.includes('@') ? email.split('@')[0] : `user_${uid.slice(0, 6)}`;
-    const result = await db
-      .insert(users)
-      .values({
-        uid,
-        email,
-        username: defaultUsername,
-        displayName: displayName || defaultUsername,
-      })
-      .onConflictDoUpdate({
-        target: users.uid,
-        set: {
+    const rawPrefix = (email.includes('@') ? email.split('@')[0] : `user_${uid.slice(0, 6)}`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 36);
+    const baseUsername = rawPrefix.length >= 2 ? rawPrefix : `user_${uid.slice(0, 6)}`;
+    const bootstrapAdmin = isBootstrapAdminEmail(email);
+    const now = new Date();
+
+    // Check if an account already exists for this Firebase UID first (always fresh role/suspension check)
+    const [existingByUid] = await db.select().from(users).where(eq(users.uid, uid));
+    let user: typeof users.$inferSelect;
+    let isNewlyCreated = false;
+
+    if (existingByUid) {
+      const lastLoginTime = existingByUid.lastLoginAt
+        ? new Date(existingByUid.lastLoginAt).getTime()
+        : 0;
+      const needsUpdate =
+        existingByUid.email !== email ||
+        !lastLoginTime ||
+        now.getTime() - lastLoginTime >= LAST_LOGIN_THROTTLE_MS;
+
+      if (needsUpdate) {
+        const [updated] = await db
+          .update(users)
+          .set({
+            email,
+            lastLoginAt: now,
+            updatedAt: now,
+          })
+          .where(eq(users.id, existingByUid.id))
+          .returning();
+        user = updated;
+      } else {
+        user = existingByUid;
+      }
+    } else {
+      isNewlyCreated = true;
+      // Ensure generated default username does not collide with an existing user
+      let candidateUsername = baseUsername;
+      const [taken] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.username, candidateUsername));
+      if (taken) {
+        candidateUsername = `${baseUsername.slice(0, 36)}_${uid.slice(0, 6)}`;
+      }
+
+      const [inserted] = await db
+        .insert(users)
+        .values({
+          uid,
           email,
-          updatedAt: new Date(),
-        },
-      })
-      .returning();
+          username: candidateUsername,
+          displayName: displayName || baseUsername,
+          role: bootstrapAdmin ? 'admin' : 'user',
+          isSuspended: false,
+          lastLoginAt: now,
+        })
+        .onConflictDoUpdate({
+          target: users.uid,
+          set: {
+            email,
+            lastLoginAt: now,
+            updatedAt: now,
+          },
+        })
+        .returning();
+      user = inserted;
+    }
 
-    const user = result[0];
-
-    // Ensure default work schedule and settings exist atomically
-    await db
-      .insert(workSchedules)
-      .values({ userId: user.id })
-      .onConflictDoNothing({ target: workSchedules.userId });
-
-    await db
-      .insert(userSettings)
-      .values({ userId: user.id })
-      .onConflictDoNothing({ target: userSettings.userId });
+    // Ensure default work schedule and settings exist atomically (once per process per user)
+    if (isNewlyCreated || !initializedDefaultsUserIds.has(user.id)) {
+      await Promise.all([
+        db
+          .insert(workSchedules)
+          .values({ userId: user.id })
+          .onConflictDoNothing({ target: workSchedules.userId }),
+        db
+          .insert(userSettings)
+          .values({ userId: user.id })
+          .onConflictDoNothing({ target: userSettings.userId }),
+      ]);
+      if (initializedDefaultsUserIds.size > 5000) {
+        initializedDefaultsUserIds.clear();
+      }
+      initializedDefaultsUserIds.add(user.id);
+    }
 
     return user;
   } catch (error) {
@@ -59,30 +310,60 @@ export async function getOrCreateUser(uid: string, email: string, displayName?: 
   }
 }
 
+export async function countActiveAdmins(): Promise<number> {
+  const [row] = await db
+    .select({ total: count() })
+    .from(users)
+    .where(and(eq(users.role, 'admin'), eq(users.isSuspended, false)));
+  return Number(row?.total ?? 0);
+}
+
+export async function recordAdminAuditLog(entry: {
+  actorUserId: number | null;
+  actorEmail: string;
+  action: string;
+  targetType: 'user' | 'attendance' | 'schedule' | 'cutoff' | 'backup' | 'security' | 'system';
+  targetId?: string | number | null;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  ipAddress?: string | null;
+}) {
+  try {
+    await db.insert(adminAuditLogs).values({
+      actorUserId: entry.actorUserId,
+      actorEmail: entry.actorEmail,
+      action: entry.action,
+      targetType: entry.targetType,
+      targetId: entry.targetId !== undefined && entry.targetId !== null ? String(entry.targetId) : null,
+      summary: entry.summary,
+      metadata: entry.metadata ? JSON.stringify(entry.metadata) : null,
+      ipAddress: entry.ipAddress ?? null,
+    });
+  } catch (error) {
+    console.error('Failed to record admin audit log:', error);
+  }
+}
+
 export async function getUserProfileBundle(userId: number) {
   try {
-    const [user] = await db.select().from(users).where(eq(users.id, userId));
-    const [schedule] = await db
-      .select()
-      .from(workSchedules)
-      .where(eq(workSchedules.userId, userId));
-    const [settings] = await db
-      .select()
-      .from(userSettings)
-      .where(eq(userSettings.userId, userId));
-    const [cfs] = await db
-      .select({
-        id: cfsCredentials.id,
-        cfsUsernameHint: cfsCredentials.cfsUsernameHint,
-        bioId: cfsCredentials.bioId,
-        connectionStatus: cfsCredentials.connectionStatus,
-        lastTestedAt: cfsCredentials.lastTestedAt,
-        lastRetrievalAt: cfsCredentials.lastRetrievalAt,
-        lastRetrievalStatus: cfsCredentials.lastRetrievalStatus,
-        updatedAt: cfsCredentials.updatedAt,
-      })
-      .from(cfsCredentials)
-      .where(eq(cfsCredentials.userId, userId));
+    const [[user], [schedule], [settings], [cfs]] = await Promise.all([
+      db.select().from(users).where(eq(users.id, userId)),
+      db.select().from(workSchedules).where(eq(workSchedules.userId, userId)),
+      db.select().from(userSettings).where(eq(userSettings.userId, userId)),
+      db
+        .select({
+          id: cfsCredentials.id,
+          cfsUsernameHint: cfsCredentials.cfsUsernameHint,
+          bioId: cfsCredentials.bioId,
+          connectionStatus: cfsCredentials.connectionStatus,
+          lastTestedAt: cfsCredentials.lastTestedAt,
+          lastRetrievalAt: cfsCredentials.lastRetrievalAt,
+          lastRetrievalStatus: cfsCredentials.lastRetrievalStatus,
+          updatedAt: cfsCredentials.updatedAt,
+        })
+        .from(cfsCredentials)
+        .where(eq(cfsCredentials.userId, userId)),
+    ]);
 
     return {
       user,
@@ -127,6 +408,7 @@ export function toScheduleConfig(row: typeof workSchedules.$inferSelect): WorkSc
     enableAfterScheduleOt: row.enableAfterScheduleOt,
     restDayMaxOtMinutes: row.restDayMaxOtMinutes,
     restDays: parseRestDaysString(row.restDays),
+    dailySchedules: parseDailySchedules(row.dailySchedules),
     overnightCutoffHour: row.overnightCutoffHour,
   };
 }
@@ -208,6 +490,8 @@ export async function saveProcessedAttendanceBatch(params: {
   source: 'manual' | 'excel' | 'raw_paste' | 'cfs';
   overwriteDuplicates: boolean;
   importId?: number | null;
+  actor?: RevisionActor;
+  reason?: string | null;
   items: Array<{
     workDate: string;
     timeIn: string | null;
@@ -219,9 +503,19 @@ export async function saveProcessedAttendanceBatch(params: {
     rawTimestamps?: { raw: string; iso: string }[];
   }>;
 }) {
-  const { userId, source, overwriteDuplicates, importId, items } = params;
+  const { userId, source, overwriteDuplicates, importId, items, reason } = params;
   const schedule = await getUserScheduleConfig(userId);
   const firstCutoffEnd = await getUserFirstCutoffEnd(userId);
+
+  let actor = params.actor;
+  if (!actor) {
+    const [u] = await db.select().from(users).where(eq(users.id, userId));
+    actor = {
+      id: u?.id ?? userId,
+      email: u?.email ?? 'unknown@user.local',
+      role: u?.role === 'admin' ? 'admin' : 'user',
+    };
+  }
 
   try {
     return await db.transaction(async (tx) => {
@@ -258,7 +552,13 @@ export async function saveProcessedAttendanceBatch(params: {
           continue;
         }
 
+        // Enforce finalized payroll cutoff lock before any write or overwrite
+        await assertNotInLockedCutoff(userId, calc.workDate, existing?.cutoffPeriodId, tx);
+
         const cutoff = await ensureCutoffPeriod(userId, calc.workDate, firstCutoffEnd, tx);
+        if (cutoff.isLocked) {
+          throw new CutoffLockedError(cutoff.id, cutoff.label);
+        }
 
         const recordPayload = {
           userId,
@@ -303,20 +603,54 @@ export async function saveProcessedAttendanceBatch(params: {
           recordRow = inserted;
         }
 
+        await recordAttendanceRevision(
+          {
+            attendanceRecordId: recordRow.id,
+            targetUserId: userId,
+            workDate: recordRow.workDate,
+            action: existing ? 'updated' : 'created',
+            actor,
+            previousValues: serializeAttendanceSnapshot(existing),
+            newValues: serializeAttendanceSnapshot(recordRow),
+            reason:
+              reason ||
+              (existing
+                ? `Overwritten via ${source} import`
+                : `Created via ${source} entry`),
+          },
+          tx,
+        );
+
         savedRecords.push(recordRow);
         savedCount++;
 
         if (item.rawTimestamps && item.rawTimestamps.length > 0) {
-          await tx.insert(rawAttendanceLogs).values(
-            item.rawTimestamps.map((rt) => ({
-              userId,
-              attendanceRecordId: recordRow.id,
-              importId: importId ?? null,
-              rawTimestamp: rt.raw,
-              parsedIso: rt.iso,
-              source,
-            })),
-          );
+          // Deduplicate against already stored raw punches for this record while preserving distinct logs
+          const existingLogs = existing
+            ? await tx
+                .select({ parsedIso: rawAttendanceLogs.parsedIso })
+                .from(rawAttendanceLogs)
+                .where(
+                  and(
+                    eq(rawAttendanceLogs.userId, userId),
+                    eq(rawAttendanceLogs.attendanceRecordId, recordRow.id),
+                  ),
+                )
+            : [];
+          const existingIsoSet = new Set(existingLogs.map((l) => l.parsedIso));
+          const toInsert = item.rawTimestamps.filter((rt) => !existingIsoSet.has(rt.iso));
+          if (toInsert.length > 0) {
+            await tx.insert(rawAttendanceLogs).values(
+              toInsert.map((rt) => ({
+                userId,
+                attendanceRecordId: recordRow.id,
+                importId: importId ?? null,
+                rawTimestamp: rt.raw,
+                parsedIso: rt.iso,
+                source,
+              })),
+            );
+          }
         }
       }
 
@@ -334,6 +668,9 @@ export async function saveProcessedAttendanceBatch(params: {
       return { savedCount, skippedDuplicates, records: savedRecords };
     });
   } catch (error) {
+    if (error instanceof CutoffLockedError) {
+      throw error;
+    }
     console.error('Attendance batch transaction failed:', error);
     throw new Error('Failed to save attendance records. No partial data was written.', {
       cause: error,
@@ -382,35 +719,84 @@ export async function getAttendanceRecordWithRawLogs(userId: number, recordId: n
       .where(and(eq(attendanceRecords.id, recordId), eq(attendanceRecords.userId, userId)));
     if (!record) return null;
 
-    const logs = await db
-      .select()
-      .from(rawAttendanceLogs)
-      .where(
-        and(
-          eq(rawAttendanceLogs.userId, userId),
-          eq(rawAttendanceLogs.attendanceRecordId, recordId),
-        ),
-      )
-      .orderBy(asc(rawAttendanceLogs.parsedIso));
+    const [logs, revisions, lockedCutoff] = await Promise.all([
+      db
+        .select()
+        .from(rawAttendanceLogs)
+        .where(
+          and(
+            eq(rawAttendanceLogs.userId, userId),
+            eq(rawAttendanceLogs.attendanceRecordId, recordId),
+          ),
+        )
+        .orderBy(asc(rawAttendanceLogs.parsedIso)),
+      db
+        .select()
+        .from(attendanceRevisions)
+        .where(
+          and(
+            eq(attendanceRevisions.targetUserId, userId),
+            eq(attendanceRevisions.workDate, record.workDate),
+          ),
+        )
+        .orderBy(desc(attendanceRevisions.createdAt))
+        .limit(30),
+      getLockedCutoffForDate(userId, record.workDate, record.cutoffPeriodId),
+    ]);
 
-    return { record, rawLogs: logs };
+    return {
+      record,
+      rawLogs: logs,
+      revisions,
+      isCutoffLocked: Boolean(lockedCutoff),
+      lockedCutoffLabel: lockedCutoff?.label ?? null,
+    };
   } catch (error) {
     console.error('Failed to load attendance record details:', error);
     throw new Error('Unable to load attendance details.', { cause: error });
   }
 }
 
-export async function recalculateAllUserRecords(userId: number) {
+export async function recalculateAllUserRecords(
+  userId: number,
+  options: { reassignCutoffs?: boolean; actor?: RevisionActor; reason?: string } = {},
+): Promise<{ recalculated: number; skippedLocked: number }> {
+  const { reassignCutoffs = false } = options;
   const schedule = await getUserScheduleConfig(userId);
   const firstCutoffEnd = await getUserFirstCutoffEnd(userId);
+  let actor = options.actor;
+  if (!actor) {
+    const [u] = await db.select().from(users).where(eq(users.id, userId));
+    actor = {
+      id: u?.id ?? userId,
+      email: u?.email ?? 'system@chronolog.local',
+      role: u?.role === 'admin' ? 'admin' : 'user',
+    };
+  }
+
   try {
-    const all = await db
-      .select()
-      .from(attendanceRecords)
-      .where(eq(attendanceRecords.userId, userId));
+    const [all, lockedCutoffs] = await Promise.all([
+      db.select().from(attendanceRecords).where(eq(attendanceRecords.userId, userId)),
+      getUserLockedCutoffPeriods(userId),
+    ]);
+
+    const lockedIdSet = new Set(lockedCutoffs.map((c) => c.id));
+    const isRecordLocked = (rec: typeof attendanceRecords.$inferSelect): boolean => {
+      if (rec.cutoffPeriodId && lockedIdSet.has(rec.cutoffPeriodId)) return true;
+      return lockedCutoffs.some((c) => rec.workDate >= c.startDate && rec.workDate <= c.endDate);
+    };
+
+    let recalculated = 0;
+    let skippedLocked = 0;
 
     await db.transaction(async (tx) => {
       for (const rec of all) {
+        // Never silently modify finalized / locked payroll cutoffs
+        if (isRecordLocked(rec)) {
+          skippedLocked++;
+          continue;
+        }
+
         const calc = calculateAttendanceMetrics(
           {
             workDate: rec.workDate,
@@ -421,11 +807,30 @@ export async function recalculateAllUserRecords(userId: number) {
           },
           schedule,
         );
-        const cutoff = await ensureCutoffPeriod(userId, rec.workDate, firstCutoffEnd, tx);
-        await tx
+
+        let cutoffPeriodId = rec.cutoffPeriodId;
+        if (reassignCutoffs || cutoffPeriodId === null) {
+          const cutoff = await ensureCutoffPeriod(userId, rec.workDate, firstCutoffEnd, tx);
+          if (cutoff.isLocked) {
+            skippedLocked++;
+            continue;
+          }
+          cutoffPeriodId = cutoff.id;
+        }
+
+        const changed =
+          rec.cutoffPeriodId !== cutoffPeriodId ||
+          rec.workingMinutes !== calc.workingMinutes ||
+          rec.validOvertimeMinutes !== calc.validOvertimeMinutes ||
+          rec.undertimeMinutes !== calc.undertimeMinutes ||
+          rec.lateMinutes !== calc.lateMinutes ||
+          rec.isRestDay !== calc.isRestDay ||
+          rec.status !== calc.status;
+
+        const [updated] = await tx
           .update(attendanceRecords)
           .set({
-            cutoffPeriodId: cutoff.id,
+            cutoffPeriodId,
             isOvernight: calc.isOvernight,
             isRestDay: calc.isRestDay,
             workingMinutes: calc.workingMinutes,
@@ -442,10 +847,34 @@ export async function recalculateAllUserRecords(userId: number) {
             warnings: calc.warnings.length > 0 ? JSON.stringify(calc.warnings) : null,
             updatedAt: new Date(),
           })
-          .where(and(eq(attendanceRecords.id, rec.id), eq(attendanceRecords.userId, userId)));
+          .where(and(eq(attendanceRecords.id, rec.id), eq(attendanceRecords.userId, userId)))
+          .returning();
+
+        if (changed && updated) {
+          await recordAttendanceRevision(
+            {
+              attendanceRecordId: updated.id,
+              targetUserId: userId,
+              workDate: updated.workDate,
+              action: 'recalculated',
+              actor,
+              previousValues: serializeAttendanceSnapshot(rec),
+              newValues: serializeAttendanceSnapshot(updated),
+              reason:
+                options.reason ||
+                (reassignCutoffs
+                  ? 'Cutoff settings updated & recalculated'
+                  : 'Work schedule updated & recalculated'),
+            },
+            tx,
+          );
+        }
+
+        recalculated++;
       }
     });
-    return all.length;
+
+    return { recalculated, skippedLocked };
   } catch (error) {
     console.error('Failed to recalculate records:', error);
     throw new Error('Unable to recalculate attendance records.', { cause: error });

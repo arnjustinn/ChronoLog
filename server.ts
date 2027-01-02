@@ -4,11 +4,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import multer from 'multer';
-import { and, asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, ne } from 'drizzle-orm';
 import { createServer as createViteServer } from 'vite';
 import { db } from './src/db/index.ts';
 import {
   attendanceRecords,
+  attendanceRevisions,
   cfsCredentials,
   importHistory,
   users,
@@ -16,16 +17,22 @@ import {
   workSchedules,
 } from './src/db/schema.ts';
 import {
+  assertNotInLockedCutoff,
+  CutoffLockedError,
   ensureCutoffPeriod,
   findExistingWorkDates,
   getAttendanceRecordWithRawLogs,
+  getCutoffLockStatus,
   getOrCreateUser,
   getUserFirstCutoffEnd,
+  getUserLockedCutoffPeriods,
   getUserProfileBundle,
   getUserScheduleConfig,
   listAttendanceRecords,
   recalculateAllUserRecords,
+  recordAttendanceRevision,
   saveProcessedAttendanceBatch,
+  serializeAttendanceSnapshot,
 } from './src/db/queries.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
@@ -36,12 +43,14 @@ import {
   getCutoffForDate,
   getTodayManilaDate,
   pad2,
+  parseDailySchedules,
   processRawTimestamps,
   shiftCutoff,
 } from './src/shared/attendanceEngine.ts';
 import {
   decryptSecret,
   encryptSecret,
+  getActiveKeyVersion,
   isPersistentEncryptionKeyConfigured,
   maskUsername,
 } from './src/server/crypto.ts';
@@ -55,6 +64,19 @@ import {
   formatTimeDisplay,
 } from './src/shared/attendanceEngine.ts';
 import {
+  listUserAnomalies,
+  listUserExportHistory,
+  listUserNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+  recordExportHistory,
+  sanitizeEmployeeProfileInput,
+  updateAnomalyResolution,
+  VALID_ANOMALY_CODES,
+  VALID_ANOMALY_STATUSES,
+} from './src/server/phase3Service.ts';
+import type { AnomalyCode, AnomalyResolutionStatus } from './src/shared/anomalyEngine.ts';
+import {
   authenticateCfsSession,
   getImportsStorageDir,
   retrieveCfsAttendance,
@@ -65,6 +87,8 @@ import {
   getFilingDateAfterCutoff,
 } from './src/shared/otFormEngine.ts';
 import { buildOtFormWorkbook, DEFAULT_SUPERVISOR_NAME } from './src/server/otFormExcel.ts';
+import { createAdminRouter } from './src/server/adminRoutes.ts';
+import { ensureDailyScheduledBackup } from './src/server/backupService.ts';
 
 const ALLOWED_EXTENSIONS = new Set(['.xlsx', '.csv']);
 const upload = multer({
@@ -142,6 +166,7 @@ function summarizeRecords(
 }
 
 async function resolveCurrentUser(req: AuthRequest) {
+  if (req.dbUser) return req.dbUser;
   const uid = req.user!.uid;
   const email = req.user!.email ?? `${uid}@user.local`;
   const name = typeof req.user!.name === 'string' ? req.user!.name : undefined;
@@ -153,10 +178,25 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '2mb' }));
 
+  // Baseline HTTP security headers (iframe-safe; avoids X-Frame-Options)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Vary', 'Authorization');
+    }
+    next();
+  });
+
   // Health endpoint
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, timezone: 'Asia/Manila' });
   });
+
+  // Admin Console API (strictly protected by Firebase Auth + server-side Admin RBAC)
+  app.use('/api/admin', createAdminRouter());
 
   // Current user profile, schedule, settings, and masked CFS state
   app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
@@ -189,11 +229,28 @@ async function startServer() {
         return;
       }
 
+      const [existingUsername] = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.username, username), ne(users.id, user.id)));
+
+      if (existingUsername) {
+        res.status(409).json({ error: 'That username is already taken. Please choose another.' });
+        return;
+      }
+
+      const profileMeta = sanitizeEmployeeProfileInput(req.body ?? {});
+
       const [updated] = await db
         .update(users)
         .set({
           username,
           displayName: displayName || username,
+          ...(profileMeta.employeeCode !== undefined ? { employeeCode: profileMeta.employeeCode } : {}),
+          ...(profileMeta.department !== undefined ? { department: profileMeta.department } : {}),
+          ...(profileMeta.position !== undefined ? { position: profileMeta.position } : {}),
+          ...(profileMeta.supervisorName !== undefined ? { supervisorName: profileMeta.supervisorName } : {}),
+          ...(profileMeta.hireDate !== undefined ? { hireDate: profileMeta.hireDate } : {}),
           updatedAt: new Date(),
         })
         .where(eq(users.id, user.id))
@@ -201,6 +258,10 @@ async function startServer() {
 
       res.json({ user: updated });
     } catch (error: unknown) {
+      if (error instanceof Error && (error.message.includes('Employee ID') || error.message.includes('Hire date'))) {
+        res.status(400).json({ error: error.message });
+        return;
+      }
       console.error('PATCH /api/account failed:', error);
       res.status(500).json({ error: 'Unable to update account details.' });
     }
@@ -238,11 +299,20 @@ async function startServer() {
         .where(eq(userSettings.userId, user.id))
         .returning();
 
+      let recalcSummary = { recalculated: 0, skippedLocked: 0 };
       if (body.recalculateCutoffs === true) {
-        await recalculateAllUserRecords(user.id);
+        recalcSummary = await recalculateAllUserRecords(user.id, {
+          reassignCutoffs: true,
+          actor: {
+            id: user.id,
+            email: user.email,
+            role: user.role === 'admin' ? 'admin' : 'user',
+          },
+          reason: 'Cutoff split settings updated by user',
+        });
       }
 
-      res.json({ settings: updated });
+      res.json({ settings: updated, ...recalcSummary });
     } catch (error: unknown) {
       console.error('PUT /api/settings failed:', error);
       res.status(500).json({ error: 'Unable to save settings.' });
@@ -279,6 +349,11 @@ async function startServer() {
       const restDaysArr: number[] = Array.isArray(b.restDays)
         ? b.restDays.map(Number).filter((d: number) => Number.isInteger(d) && d >= 0 && d <= 6)
         : [0, 6];
+      const sanitizedDailySchedules = parseDailySchedules(b.dailySchedules);
+      const dailySchedulesJson =
+        Object.keys(sanitizedDailySchedules).length > 0
+          ? JSON.stringify(sanitizedDailySchedules)
+          : null;
 
       await db
         .update(workSchedules)
@@ -294,36 +369,101 @@ async function startServer() {
           enableAfterScheduleOt: Boolean(b.enableAfterScheduleOt ?? true),
           restDayMaxOtMinutes,
           restDays: restDaysArr.join(','),
+          dailySchedules: dailySchedulesJson,
           overnightCutoffHour,
           updatedAt: new Date(),
         })
         .where(eq(workSchedules.userId, user.id));
 
       let recalculated = 0;
+      let skippedLocked = 0;
       if (b.recalculateExisting !== false) {
-        recalculated = await recalculateAllUserRecords(user.id);
+        // Recalculate open attendance metrics without touching finalized/locked payroll cutoffs
+        const result = await recalculateAllUserRecords(user.id, {
+          reassignCutoffs: false,
+          actor: {
+            id: user.id,
+            email: user.email,
+            role: user.role === 'admin' ? 'admin' : 'user',
+          },
+          reason: 'Work schedule updated by user',
+        });
+        recalculated = result.recalculated;
+        skippedLocked = result.skippedLocked;
       }
 
       const schedule = await getUserScheduleConfig(user.id);
-      res.json({ schedule, recalculated });
+      res.json({ schedule, recalculated, skippedLocked });
     } catch (error: unknown) {
       console.error('PUT /api/schedule failed:', error);
       res.status(500).json({ error: 'Unable to update work schedule.' });
     }
   });
 
-  // Dashboard analytics & current cutoff summary (100% database-driven)
+  // Dashboard analytics & current cutoff summary (100% database-driven, single-pass aggregation)
   app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await resolveCurrentUser(req);
-      const firstCutoffEnd = await getUserFirstCutoffEnd(user.id);
       const today = getTodayManilaDate();
+
+      const [firstCutoffEnd, allRecords] = await Promise.all([
+        getUserFirstCutoffEnd(user.id),
+        listAttendanceRecords({ userId: user.id, sortDir: 'desc' }),
+      ]);
       const currentCutoff = getCutoffForDate(today, firstCutoffEnd);
 
-      const allRecords = await listAttendanceRecords({ userId: user.id, sortDir: 'desc' });
-      const cutoffRecords = allRecords.filter(
-        (r) => r.workDate >= currentCutoff.startDate && r.workDate <= currentCutoff.endDate,
-      );
+      const cutoffRecords: (typeof attendanceRecords.$inferSelect)[] = [];
+      const monthMap = new Map<
+        string,
+        {
+          month: string;
+          daysPresent: number;
+          workingHours: number;
+          overtimeHours: number;
+          undertimeHours: number;
+          lateMinutes: number;
+          onTimeDays: number;
+        }
+      >();
+      const statusCounts = {
+        onTime: 0,
+        late: 0,
+        undertime: 0,
+        restDay: 0,
+        incomplete: 0,
+      };
+
+      for (const r of allRecords) {
+        if (r.workDate >= currentCutoff.startDate && r.workDate <= currentCutoff.endDate) {
+          cutoffRecords.push(r);
+        }
+
+        const ym = r.workDate.slice(0, 7);
+        const cur = monthMap.get(ym) ?? {
+          month: ym,
+          daysPresent: 0,
+          workingHours: 0,
+          overtimeHours: 0,
+          undertimeHours: 0,
+          lateMinutes: 0,
+          onTimeDays: 0,
+        };
+        if (r.status !== 'Incomplete' && r.status !== 'Absent') {
+          cur.daysPresent++;
+          cur.workingHours += r.workingMinutes / 60;
+          cur.overtimeHours += r.validOvertimeMinutes / 60;
+          cur.undertimeHours += r.undertimeMinutes / 60;
+          cur.lateMinutes += r.lateMinutes;
+          if (r.lateMinutes === 0 && !r.isRestDay) cur.onTimeDays++;
+        }
+        monthMap.set(ym, cur);
+
+        if (r.status === 'Incomplete') statusCounts.incomplete++;
+        else if (r.isRestDay) statusCounts.restDay++;
+        else if (r.lateMinutes > 0) statusCounts.late++;
+        else if (r.undertimeMinutes > 0) statusCounts.undertime++;
+        else statusCounts.onTime++;
+      }
 
       // If current calendar cutoff has no records yet, also expose latest populated cutoff info
       let activeCutoff = currentCutoff;
@@ -347,51 +487,18 @@ async function startServer() {
       const recentAttendance = allRecords.slice(0, 8);
 
       // Daily chart data (up to last 14 recorded days in ascending order)
-      const chartRecords = [...allRecords].slice(0, 14).reverse().map((r) => ({
-        workDate: r.workDate,
-        label: r.workDate.slice(5),
-        workingHours: Number((r.workingMinutes / 60).toFixed(2)),
-        overtimeHours: Number((r.validOvertimeMinutes / 60).toFixed(2)),
-        undertimeHours: Number((r.undertimeMinutes / 60).toFixed(2)),
-        lateMinutes: r.lateMinutes,
-        status: r.status,
-      }));
-
-      // Monthly attendance summary (last 6 months with data)
-      const monthMap = new Map<
-        string,
-        {
-          month: string;
-          daysPresent: number;
-          workingHours: number;
-          overtimeHours: number;
-          undertimeHours: number;
-          lateMinutes: number;
-          onTimeDays: number;
-        }
-      >();
-
-      for (const r of allRecords) {
-        const ym = r.workDate.slice(0, 7);
-        const cur = monthMap.get(ym) ?? {
-          month: ym,
-          daysPresent: 0,
-          workingHours: 0,
-          overtimeHours: 0,
-          undertimeHours: 0,
-          lateMinutes: 0,
-          onTimeDays: 0,
-        };
-        if (r.status !== 'Incomplete' && r.status !== 'Absent') {
-          cur.daysPresent++;
-          cur.workingHours += r.workingMinutes / 60;
-          cur.overtimeHours += r.validOvertimeMinutes / 60;
-          cur.undertimeHours += r.undertimeMinutes / 60;
-          cur.lateMinutes += r.lateMinutes;
-          if (r.lateMinutes === 0 && !r.isRestDay) cur.onTimeDays++;
-        }
-        monthMap.set(ym, cur);
-      }
+      const chartRecords = allRecords
+        .slice(0, 14)
+        .reverse()
+        .map((r) => ({
+          workDate: r.workDate,
+          label: r.workDate.slice(5),
+          workingHours: Number((r.workingMinutes / 60).toFixed(2)),
+          overtimeHours: Number((r.validOvertimeMinutes / 60).toFixed(2)),
+          undertimeHours: Number((r.undertimeMinutes / 60).toFixed(2)),
+          lateMinutes: r.lateMinutes,
+          status: r.status,
+        }));
 
       const monthlySummary = Array.from(monthMap.values())
         .sort((a, b) => a.month.localeCompare(b.month))
@@ -403,22 +510,6 @@ async function startServer() {
           undertimeHours: Number(m.undertimeHours.toFixed(2)),
           consistencyPct: m.daysPresent > 0 ? Math.round((m.onTimeDays / m.daysPresent) * 100) : 0,
         }));
-
-      // Consistency breakdown across all records
-      const statusCounts = {
-        onTime: 0,
-        late: 0,
-        undertime: 0,
-        restDay: 0,
-        incomplete: 0,
-      };
-      for (const r of allRecords) {
-        if (r.status === 'Incomplete') statusCounts.incomplete++;
-        else if (r.isRestDay) statusCounts.restDay++;
-        else if (r.lateMinutes > 0) statusCounts.late++;
-        else if (r.undertimeMinutes > 0) statusCounts.undertime++;
-        else statusCounts.onTime++;
-      }
 
       res.json({
         currentCutoff,
@@ -453,23 +544,42 @@ async function startServer() {
       const status = typeof req.query.status === 'string' ? req.query.status : undefined;
       const sortDir = req.query.sortDir === 'asc' ? 'asc' : 'desc';
 
-      const records = await listAttendanceRecords({
-        userId: user.id,
-        startDate,
-        endDate,
-        source,
-        status,
-        sortDir,
+      const [records, lockedCutoffs] = await Promise.all([
+        listAttendanceRecords({
+          userId: user.id,
+          startDate,
+          endDate,
+          source,
+          status,
+          sortDir,
+        }),
+        getUserLockedCutoffPeriods(user.id),
+      ]);
+
+      const lockedById = new Map(lockedCutoffs.map((c) => [c.id, c]));
+      const enrichedRecords = records.map((r) => {
+        const lockedMatch =
+          (r.cutoffPeriodId ? lockedById.get(r.cutoffPeriodId) ?? null : null) ??
+          lockedCutoffs.find((c) => r.workDate >= c.startDate && r.workDate <= c.endDate) ??
+          null;
+        return {
+          ...r,
+          isCutoffLocked: Boolean(lockedMatch),
+          lockedCutoffLabel: lockedMatch?.label ?? null,
+        };
       });
 
-      res.json({ records });
+      res.json({
+        records: enrichedRecords,
+        lockedCutoffIds: Array.from(lockedById.keys()),
+      });
     } catch (error: unknown) {
       console.error('GET /api/attendance failed:', error);
       res.status(500).json({ error: 'Unable to load attendance records.' });
     }
   });
 
-  // Get attendance record detail + raw logs
+  // Get attendance record detail + raw logs + revision history
   app.get('/api/attendance/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await resolveCurrentUser(req);
@@ -487,6 +597,41 @@ async function startServer() {
     } catch (error: unknown) {
       console.error('GET /api/attendance/:id failed:', error);
       res.status(500).json({ error: 'Unable to load attendance details.' });
+    }
+  });
+
+  // Get immutable revision history for a specific user-owned attendance record
+  app.get('/api/attendance/:id/revisions', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid record ID.' });
+        return;
+      }
+      const [rec] = await db
+        .select({ id: attendanceRecords.id, workDate: attendanceRecords.workDate })
+        .from(attendanceRecords)
+        .where(and(eq(attendanceRecords.id, id), eq(attendanceRecords.userId, user.id)));
+      if (!rec) {
+        res.status(404).json({ error: 'Attendance record not found.' });
+        return;
+      }
+      const revisions = await db
+        .select()
+        .from(attendanceRevisions)
+        .where(
+          and(
+            eq(attendanceRevisions.targetUserId, user.id),
+            eq(attendanceRevisions.workDate, rec.workDate),
+          ),
+        )
+        .orderBy(desc(attendanceRevisions.createdAt))
+        .limit(50);
+      res.json({ revisions });
+    } catch (error: unknown) {
+      console.error('GET /api/attendance/:id/revisions failed:', error);
+      res.status(500).json({ error: 'Unable to load attendance change history.' });
     }
   });
 
@@ -551,6 +696,12 @@ async function startServer() {
         userId: user.id,
         source: 'manual',
         overwriteDuplicates: Boolean(overwriteDuplicates),
+        actor: {
+          id: user.id,
+          email: user.email,
+          role: user.role === 'admin' ? 'admin' : 'user',
+        },
+        reason: typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 300) : null,
         items: [
           {
             workDate,
@@ -568,6 +719,10 @@ async function startServer() {
 
       res.status(201).json({ record: result.records[0] });
     } catch (error: unknown) {
+      if (error instanceof CutoffLockedError) {
+        res.status(423).json({ error: error.message, cutoffLocked: true, cutoffLabel: error.cutoffLabel });
+        return;
+      }
       console.error('POST /api/attendance failed:', error);
       res.status(500).json({ error: 'Unable to save attendance record.' });
     }
@@ -643,51 +798,92 @@ async function startServer() {
         return;
       }
 
+      const editReason =
+        typeof req.body?.reason === 'string' && req.body.reason.trim()
+          ? req.body.reason.trim().slice(0, 300)
+          : 'Manual attendance edit';
+
+      // Enforce finalized cutoff lock on both original and target work dates
+      await assertNotInLockedCutoff(user.id, existing.workDate, existing.cutoffPeriodId);
+      if (workDate !== existing.workDate) {
+        await assertNotInLockedCutoff(user.id, workDate);
+      }
+
       const schedule = await getUserScheduleConfig(user.id);
       const firstCutoffEnd = await getUserFirstCutoffEnd(user.id);
       const calc = calculateAttendanceMetrics(
         { workDate, timeIn, timeOut, scheduledTimeIn, scheduledTimeOut, isRestDayOverride },
         schedule,
       );
-      const cutoff = await ensureCutoffPeriod(user.id, calc.workDate, firstCutoffEnd);
 
-      const [updated] = await db
-        .update(attendanceRecords)
-        .set({
-          cutoffPeriodId: cutoff.id,
-          workDate: calc.workDate,
-          timeIn: calc.timeIn,
-          timeOut: calc.timeOut,
-          scheduledTimeIn: calc.scheduledTimeIn,
-          scheduledTimeOut: calc.scheduledTimeOut,
-          isOvernight: calc.isOvernight,
-          isRestDay: calc.isRestDay,
-          workingMinutes: calc.workingMinutes,
-          regularMinutes: calc.regularMinutes,
-          validOvertimeMinutes: calc.validOvertimeMinutes,
-          beforeScheduleOtMinutes: calc.beforeScheduleOtMinutes,
-          afterScheduleOtMinutes: calc.afterScheduleOtMinutes,
-          restDayMinutes: calc.restDayMinutes,
-          invalidOvertimeMinutes: calc.invalidOvertimeMinutes,
-          undertimeMinutes: calc.undertimeMinutes,
-          earlyOutMinutes: calc.earlyOutMinutes,
-          lateMinutes: calc.lateMinutes,
-          status: calc.status,
-          notes,
-          warnings: calc.warnings.length > 0 ? JSON.stringify(calc.warnings) : null,
-          updatedAt: new Date(),
-        })
-        .where(and(eq(attendanceRecords.id, id), eq(attendanceRecords.userId, user.id)))
-        .returning();
+      const updated = await db.transaction(async (tx) => {
+        const cutoff = await ensureCutoffPeriod(user.id, calc.workDate, firstCutoffEnd, tx);
+        if (cutoff.isLocked) {
+          throw new CutoffLockedError(cutoff.id, cutoff.label);
+        }
+
+        const [row] = await tx
+          .update(attendanceRecords)
+          .set({
+            cutoffPeriodId: cutoff.id,
+            workDate: calc.workDate,
+            timeIn: calc.timeIn,
+            timeOut: calc.timeOut,
+            scheduledTimeIn: calc.scheduledTimeIn,
+            scheduledTimeOut: calc.scheduledTimeOut,
+            isOvernight: calc.isOvernight,
+            isRestDay: calc.isRestDay,
+            workingMinutes: calc.workingMinutes,
+            regularMinutes: calc.regularMinutes,
+            validOvertimeMinutes: calc.validOvertimeMinutes,
+            beforeScheduleOtMinutes: calc.beforeScheduleOtMinutes,
+            afterScheduleOtMinutes: calc.afterScheduleOtMinutes,
+            restDayMinutes: calc.restDayMinutes,
+            invalidOvertimeMinutes: calc.invalidOvertimeMinutes,
+            undertimeMinutes: calc.undertimeMinutes,
+            earlyOutMinutes: calc.earlyOutMinutes,
+            lateMinutes: calc.lateMinutes,
+            status: calc.status,
+            notes,
+            warnings: calc.warnings.length > 0 ? JSON.stringify(calc.warnings) : null,
+            updatedAt: new Date(),
+          })
+          .where(and(eq(attendanceRecords.id, id), eq(attendanceRecords.userId, user.id)))
+          .returning();
+
+        await recordAttendanceRevision(
+          {
+            attendanceRecordId: row.id,
+            targetUserId: user.id,
+            workDate: row.workDate,
+            action: 'updated',
+            actor: {
+              id: user.id,
+              email: user.email,
+              role: user.role === 'admin' ? 'admin' : 'user',
+            },
+            previousValues: serializeAttendanceSnapshot(existing),
+            newValues: serializeAttendanceSnapshot(row),
+            reason: editReason,
+          },
+          tx,
+        );
+
+        return row;
+      });
 
       res.json({ record: updated });
     } catch (error: unknown) {
+      if (error instanceof CutoffLockedError) {
+        res.status(423).json({ error: error.message, cutoffLocked: true, cutoffLabel: error.cutoffLabel });
+        return;
+      }
       console.error('PUT /api/attendance/:id failed:', error);
       res.status(500).json({ error: 'Unable to update attendance record.' });
     }
   });
 
-  // Delete attendance record
+  // Delete attendance record (blocked if payroll cutoff is locked; logged to revision history)
   app.delete('/api/attendance/:id', requireAuth, async (req: AuthRequest, res) => {
     try {
       const user = await resolveCurrentUser(req);
@@ -697,18 +893,51 @@ async function startServer() {
         return;
       }
 
-      const deleted = await db
-        .delete(attendanceRecords)
-        .where(and(eq(attendanceRecords.id, id), eq(attendanceRecords.userId, user.id)))
-        .returning();
+      const [existing] = await db
+        .select()
+        .from(attendanceRecords)
+        .where(and(eq(attendanceRecords.id, id), eq(attendanceRecords.userId, user.id)));
 
-      if (deleted.length === 0) {
+      if (!existing) {
         res.status(404).json({ error: 'Attendance record not found.' });
         return;
       }
 
+      await assertNotInLockedCutoff(user.id, existing.workDate, existing.cutoffPeriodId);
+
+      await db.transaction(async (tx) => {
+        await recordAttendanceRevision(
+          {
+            attendanceRecordId: existing.id,
+            targetUserId: user.id,
+            workDate: existing.workDate,
+            action: 'deleted',
+            actor: {
+              id: user.id,
+              email: user.email,
+              role: user.role === 'admin' ? 'admin' : 'user',
+            },
+            previousValues: serializeAttendanceSnapshot(existing),
+            newValues: null,
+            reason:
+              typeof req.body?.reason === 'string' && req.body.reason.trim()
+                ? req.body.reason.trim().slice(0, 300)
+                : 'Deleted by user',
+          },
+          tx,
+        );
+
+        await tx
+          .delete(attendanceRecords)
+          .where(and(eq(attendanceRecords.id, id), eq(attendanceRecords.userId, user.id)));
+      });
+
       res.json({ deletedId: id });
     } catch (error: unknown) {
+      if (error instanceof CutoffLockedError) {
+        res.status(423).json({ error: error.message, cutoffLocked: true, cutoffLabel: error.cutoffLabel });
+        return;
+      }
       console.error('DELETE /api/attendance/:id failed:', error);
       res.status(500).json({ error: 'Unable to delete attendance record.' });
     }
@@ -837,9 +1066,12 @@ async function startServer() {
         });
       } catch (error: unknown) {
         console.error('POST /api/processor/preview-upload failed:', error);
-        res.status(400).json({
-          error: 'Could not read the spreadsheet file. Ensure it is a valid Excel or CSV workbook.',
-        });
+        const msg =
+          error instanceof Error &&
+          (error.message.includes('Invalid Excel') || error.message.includes('Invalid CSV'))
+            ? error.message
+            : 'Could not read the spreadsheet file. Ensure it is a valid Excel or CSV workbook.';
+        res.status(400).json({ error: msg });
       }
     });
   });
@@ -968,11 +1200,24 @@ async function startServer() {
         source: safeSource,
         overwriteDuplicates: Boolean(overwriteDuplicates),
         importId: Number.isInteger(importId) ? importId : null,
+        actor: {
+          id: user.id,
+          email: user.email,
+          role: user.role === 'admin' ? 'admin' : 'user',
+        },
         items: sanitizedItems,
       });
 
       res.json(result);
     } catch (error: unknown) {
+      if (error instanceof CutoffLockedError) {
+        res.status(423).json({
+          error: error.message,
+          cutoffLocked: true,
+          cutoffLabel: error.cutoffLabel,
+        });
+        return;
+      }
       console.error('POST /api/processor/commit failed:', error);
       res.status(500).json({
         error: error instanceof Error ? error.message : 'Failed to commit attendance records.',
@@ -1100,6 +1345,7 @@ async function startServer() {
       const passwordEnc = cfsPassword ? encryptSecret(cfsPassword) : existing!.cfsPasswordEnc;
       const usernameHint = cfsUsername ? maskUsername(cfsUsername) : existing!.cfsUsernameHint;
 
+      const activeKeyVersion = getActiveKeyVersion();
       const [saved] = await db
         .insert(cfsCredentials)
         .values({
@@ -1108,6 +1354,7 @@ async function startServer() {
           cfsPasswordEnc: passwordEnc,
           cfsUsernameHint: usernameHint,
           bioId,
+          keyVersion: activeKeyVersion,
           connectionStatus: 'untested',
           updatedAt: new Date(),
         })
@@ -1118,6 +1365,7 @@ async function startServer() {
             cfsPasswordEnc: passwordEnc,
             cfsUsernameHint: usernameHint,
             bioId,
+            keyVersion: activeKeyVersion,
             connectionStatus: 'untested',
             updatedAt: new Date(),
           },
@@ -1415,8 +1663,11 @@ async function startServer() {
         compareCutoff.endDate,
       );
 
+      const lockStatus = await getCutoffLockStatus(user.id, cutoff.year, cutoff.month, cutoff.half);
+
       res.json({
         cutoff,
+        lockStatus,
         summary,
         records,
         compareCutoff,
@@ -1499,13 +1750,29 @@ async function startServer() {
       ];
 
       const buffer = await buildWorkbookFromRows(`Cutoff_${cutoff.key}`, rows);
+      const exportFileName = `Attendance_Cutoff_${cutoff.key}.xlsx`;
+
+      await recordExportHistory({
+        userId: user.id,
+        generatedByUserId: user.id,
+        generatedByEmail: user.email,
+        exportType: 'cutoff_excel',
+        fileName: exportFileName,
+        cutoffLabel: cutoff.label,
+        dateRangeStart: cutoff.startDate,
+        dateRangeEnd: cutoff.endDate,
+        recordCount: records.length,
+        totalMinutes: summary.totalWorkingMinutes,
+        metadata: { year: cutoff.year, month: cutoff.month, half: cutoff.half, key: cutoff.key },
+      });
+
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       );
       res.setHeader(
         'Content-Disposition',
-        `attachment; filename="Attendance_Cutoff_${cutoff.key}.xlsx"`,
+        `attachment; filename="${exportFileName}"`,
       );
       res.send(buffer);
     } catch (error: unknown) {
@@ -1610,11 +1877,14 @@ async function startServer() {
             ? metadata.employeeName.trim().slice(0, 100)
             : user.displayName || user.username,
         position:
-          typeof metadata?.position === 'string'
+          typeof metadata?.position === 'string' && metadata.position.trim()
             ? metadata.position.trim().slice(0, 100)
-            : '',
+            : user.position || '',
         dateFiled: rawDateFiled,
-        supervisorName: DEFAULT_SUPERVISOR_NAME,
+        supervisorName:
+          typeof metadata?.supervisorName === 'string' && metadata.supervisorName.trim()
+            ? metadata.supervisorName.trim().slice(0, 100)
+            : user.supervisorName || DEFAULT_SUPERVISOR_NAME,
         otPurpose: 'Need AM Support',
         rdotPurpose:
           typeof metadata?.rdotPurpose === 'string' && metadata.rdotPurpose.trim()
@@ -1641,6 +1911,25 @@ async function startServer() {
       });
 
       const fileName = buildOtFormFilename(kind, startDate, endDate);
+      const totalFormMinutes = qualifyingRows.reduce(
+        (acc, row) => acc + (kind === 'ot' ? row.regularFormOtMinutes : row.restDayCreditedMinutes),
+        0,
+      );
+
+      await recordExportHistory({
+        userId: user.id,
+        generatedByUserId: user.id,
+        generatedByEmail: user.email,
+        exportType: kind === 'ot' ? 'ot_form' : 'rdot_form',
+        fileName,
+        cutoffLabel: safeCutoffLabel,
+        dateRangeStart: startDate,
+        dateRangeEnd: endDate,
+        recordCount: qualifyingRows.length,
+        totalMinutes: totalFormMinutes,
+        metadata: { kind, dateFiled: rawDateFiled, employeeName: meta.employeeName },
+      });
+
       res.setHeader(
         'Content-Type',
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -1651,6 +1940,137 @@ async function startServer() {
     } catch (error: unknown) {
       console.error('POST /api/ot-forms/export failed:', error);
       res.status(500).json({ error: 'Unable to generate Excel OT form.' });
+    }
+  });
+
+  // Phase 3: Attendance Anomaly Center (User-scoped)
+  app.get('/api/anomalies', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const startDate =
+        typeof req.query.startDate === 'string' && DATE_RE.test(req.query.startDate)
+          ? req.query.startDate
+          : undefined;
+      const endDate =
+        typeof req.query.endDate === 'string' && DATE_RE.test(req.query.endDate)
+          ? req.query.endDate
+          : undefined;
+      const anomalyCode = typeof req.query.anomalyCode === 'string' ? req.query.anomalyCode : 'all';
+      const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+
+      const result = await listUserAnomalies(user.id, {
+        startDate,
+        endDate,
+        anomalyCode,
+        status,
+        q,
+      });
+      res.json(result);
+    } catch (error: unknown) {
+      console.error('GET /api/anomalies failed:', error);
+      res.status(500).json({ error: 'Unable to load attendance anomalies.' });
+    }
+  });
+
+  app.post('/api/anomalies/:recordId/resolve', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const recordId = Number(req.params.recordId);
+      if (!Number.isInteger(recordId) || recordId <= 0) {
+        res.status(400).json({ error: 'Invalid attendance record ID.' });
+        return;
+      }
+
+      const anomalyCode = typeof req.body?.anomalyCode === 'string' ? req.body.anomalyCode.trim() : '';
+      const status = typeof req.body?.status === 'string' ? req.body.status.trim() : 'resolved';
+      const resolutionNote =
+        typeof req.body?.resolutionNote === 'string' ? req.body.resolutionNote.trim() : null;
+
+      if (!(VALID_ANOMALY_CODES as string[]).includes(anomalyCode)) {
+        res.status(400).json({ error: 'Invalid anomaly type.' });
+        return;
+      }
+      if (!(VALID_ANOMALY_STATUSES as string[]).includes(status)) {
+        res.status(400).json({ error: 'Status must be open, resolved, or dismissed.' });
+        return;
+      }
+
+      const { saved } = await updateAnomalyResolution({
+        targetUserId: user.id,
+        attendanceRecordId: recordId,
+        anomalyCode: anomalyCode as AnomalyCode,
+        status: status as AnomalyResolutionStatus,
+        resolutionNote,
+        actor: { id: user.id, email: user.email },
+      });
+
+      res.json({ resolution: saved });
+    } catch (error: unknown) {
+      if (error instanceof Error && error.message.includes('not found')) {
+        res.status(404).json({ error: error.message });
+        return;
+      }
+      console.error('POST /api/anomalies/:recordId/resolve failed:', error);
+      res.status(500).json({ error: 'Unable to update anomaly status.' });
+    }
+  });
+
+  // Phase 3: Export History (User-scoped)
+  app.get('/api/exports', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const exportType = typeof req.query.exportType === 'string' ? req.query.exportType : 'all';
+      const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+      const exportsList = await listUserExportHistory(user.id, { exportType, q });
+      res.json({ exports: exportsList });
+    } catch (error: unknown) {
+      console.error('GET /api/exports failed:', error);
+      res.status(500).json({ error: 'Unable to load export history.' });
+    }
+  });
+
+  // Phase 3: Smart Notification Center (User-scoped)
+  app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const unreadOnly = req.query.unreadOnly === 'true';
+      const result = await listUserNotifications(user.id, unreadOnly);
+      res.json(result);
+    } catch (error: unknown) {
+      console.error('GET /api/notifications failed:', error);
+      res.status(500).json({ error: 'Unable to load notifications.' });
+    }
+  });
+
+  app.post('/api/notifications/:id/read', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'Invalid notification ID.' });
+        return;
+      }
+      const updated = await markNotificationRead(user.id, id);
+      if (!updated) {
+        res.status(404).json({ error: 'Notification not found.' });
+        return;
+      }
+      res.json({ notification: updated });
+    } catch (error: unknown) {
+      console.error('POST /api/notifications/:id/read failed:', error);
+      res.status(500).json({ error: 'Unable to mark notification as read.' });
+    }
+  });
+
+  app.post('/api/notifications/read-all', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const user = await resolveCurrentUser(req);
+      await markAllNotificationsRead(user.id);
+      res.json({ ok: true });
+    } catch (error: unknown) {
+      console.error('POST /api/notifications/read-all failed:', error);
+      res.status(500).json({ error: 'Unable to mark notifications as read.' });
     }
   });
 
@@ -1734,6 +2154,12 @@ async function startServer() {
   const port = Number(process.env['PORT']) || 3000;
   app.listen(port, '0.0.0.0', () => {
     console.log(`ChronoLog Attendance Tracker server listening on http://0.0.0.0:${port}`);
+    // Non-blocking daily encrypted backup check (Asia/Manila) + periodic 6h check
+    void ensureDailyScheduledBackup();
+    const timer = setInterval(() => {
+      void ensureDailyScheduledBackup();
+    }, 6 * 60 * 60 * 1000);
+    timer.unref();
   });
 }
 

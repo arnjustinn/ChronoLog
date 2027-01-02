@@ -3,6 +3,7 @@ import {
   formatHHmmDisplay,
   isoToEpochMinutes,
   parseTimeToMinutes,
+  resolveScheduledTimesForDate,
   type WorkScheduleConfig,
 } from './attendanceEngine.ts';
 
@@ -270,19 +271,32 @@ export function evaluateOtFormRows(
       }
     }
 
-    const effectiveRegInStr = rec.scheduledTimeIn || schedule.regularTimeIn;
-    const effectiveRegOutStr = rec.scheduledTimeOut || schedule.regularTimeOut;
+    const resolvedSched = resolveScheduledTimesForDate(
+      rec.workDate,
+      schedule,
+      rec.scheduledTimeIn,
+      rec.scheduledTimeOut,
+      rec.isRestDay,
+    );
+    const effectiveRegInStr = resolvedSched.timeIn;
+    const effectiveRegOutStr = resolvedSched.timeOut;
     const regIn = parseTimeToMinutes(effectiveRegInStr);
     let regOut = parseTimeToMinutes(effectiveRegOutStr);
     if (regOut <= regIn) regOut += 1440;
 
-    // For default 10:30 AM – 9:00 PM:
-    // Morning qualifying threshold = 8:30 AM (regIn - 120), fixed window 8:30 AM – 10:00 AM (90 min)
-    // Evening qualifying threshold = 11:00 PM (regOut + 120), fixed window 9:00 PM – 11:00 PM (120 min)
-    const morningThreshold = regIn - 120;
-    const morningEnd = regIn - 30;
+    // Derive qualification thresholds from configured minOvertimeMinutes (default 120m = 2h).
+    // For default 10:30 AM – 9:00 PM with minOvertimeMinutes = 120:
+    // - Morning OT: In <= 8:30 AM -> fixed 8:30 AM – 10:00 AM (90 min / 1.5h, 30m pre-shift buffer excluded)
+    // - Evening OT: Out >= 11:00 PM -> fixed 9:00 PM – 11:00 PM (120 min / 2.0h)
+    const minOtThreshold = Math.max(60, schedule.minOvertimeMinutes || 120);
+    const morningBuffer = minOtThreshold >= 90 ? 30 : 0;
+    const morningThreshold = regIn - minOtThreshold;
+    const morningEnd = regIn - morningBuffer;
+    const morningFixedMinutes = Math.max(0, morningEnd - morningThreshold);
+
     const eveningStart = regOut;
-    const eveningEnd = regOut + 120;
+    const eveningEnd = regOut + minOtThreshold;
+    const eveningFixedMinutes = minOtThreshold;
 
     const morningStartHHmm = minutesToHHmm(morningThreshold);
     const morningEndHHmm = minutesToHHmm(morningEnd);
@@ -295,11 +309,35 @@ export function evaluateOtFormRows(
     if (hasValidPair && !rec.isRestDay && rec.status !== 'Incomplete') {
       const inRel = inEpoch! - baseMidnight!;
       const outRel = outEpoch! - baseMidnight!;
-      if (inRel <= morningThreshold) {
-        morningQualified = true;
+
+      if (schedule.enableBeforeScheduleOt && morningFixedMinutes > 0 && inRel <= morningThreshold) {
+        if (outRel >= morningEnd) {
+          morningQualified = true;
+          if (outRel < regIn) {
+            warnings.push(
+              'Employee clocked out before the regular shift start; verify Morning OT completion.',
+            );
+          }
+        } else {
+          warnings.push(
+            'Clocked in early enough for Morning OT, but clocked out before the Morning OT window ended.',
+          );
+        }
       }
-      if (outRel >= eveningEnd) {
-        eveningQualified = true;
+
+      // Ensure evening OT never overlaps morning OT window and covers the full evening OT window
+      if (
+        schedule.enableAfterScheduleOt &&
+        eveningStart >= morningEnd &&
+        outRel >= eveningEnd
+      ) {
+        if (inRel <= eveningStart) {
+          eveningQualified = true;
+        } else {
+          warnings.push(
+            'Clocked in after regular shift end; verify Evening OT eligibility.',
+          );
+        }
       }
     }
 
@@ -309,7 +347,7 @@ export function evaluateOtFormRows(
       endHHmm: morningEndHHmm,
       startDisplay: formatHHmmDisplay(morningStartHHmm),
       endDisplay: formatHHmmDisplay(morningEndHHmm),
-      minutes: morningQualified ? 90 : 0,
+      minutes: morningQualified ? morningFixedMinutes : 0,
     };
 
     const eveningOt: FixedOtSlot = {
@@ -318,7 +356,7 @@ export function evaluateOtFormRows(
       endHHmm: eveningEndHHmm,
       startDisplay: formatHHmmDisplay(eveningStartHHmm),
       endDisplay: formatHHmmDisplay(eveningEndHHmm),
-      minutes: eveningQualified ? 120 : 0,
+      minutes: eveningQualified ? eveningFixedMinutes : 0,
     };
 
     const regularFormOtMinutes = morningOt.minutes + eveningOt.minutes;
@@ -332,10 +370,10 @@ export function evaluateOtFormRows(
             ? 'Need PM Support'
             : '';
 
-    const restDayRenderedMinutes = rec.isRestDay && hasValidPair ? rec.workingMinutes : 0;
+    const restDayRenderedMinutes = rec.isRestDay && hasValidPair ? Math.max(0, rec.workingMinutes) : 0;
     const restDayCreditedMinutes =
       rec.isRestDay && hasValidPair
-        ? Math.min(rec.workingMinutes, schedule.restDayMaxOtMinutes)
+        ? Math.max(0, Math.min(rec.workingMinutes, schedule.restDayMaxOtMinutes))
         : 0;
     // Section 18.7: Do NOT exclude rest-day attendance just because rendered hours are below 8 hours
     const qualifiesForRdotForm = rec.isRestDay && hasValidPair && rec.workingMinutes > 0;

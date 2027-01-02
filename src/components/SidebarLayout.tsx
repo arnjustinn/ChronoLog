@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   LayoutDashboard,
   ClipboardList,
@@ -18,14 +18,20 @@ import {
   X,
   Clock,
   Plus,
+  ShieldCheck,
+  AlertTriangle,
+  History,
 } from 'lucide-react';
+import { NotificationBell } from './NotificationBell';
 
 export type PageId =
   | 'dashboard'
   | 'records'
+  | 'anomalies'
   | 'processor'
   | 'cfs'
   | 'reports'
+  | 'exports'
   | 'ot-forms'
   | 'calendar'
   | 'settings'
@@ -41,16 +47,21 @@ interface SidebarLayoutProps {
   onLogout: () => void;
   username: string;
   email: string;
+  isAdmin?: boolean;
+  onOpenAdmin?: () => void;
+  refreshKey?: number;
   children: ReactNode;
 }
 
 const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'records', label: 'Attendance Records', icon: ClipboardList },
+  { id: 'anomalies', label: 'Anomaly Center', icon: AlertTriangle },
   { id: 'processor', label: 'Attendance Processor', icon: Cpu },
   { id: 'cfs', label: 'CFS Integration', icon: CloudDownload },
   { id: 'reports', label: 'Cutoff Reports', icon: FileBarChart2 },
   { id: 'ot-forms', label: 'OT Forms', icon: FileCheck2 },
+  { id: 'exports', label: 'Export History', icon: History },
   { id: 'calendar', label: 'Calendar', icon: CalendarDays },
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'account', label: 'My Account', icon: UserCircle },
@@ -59,10 +70,12 @@ const NAV_ITEMS: Array<{ id: PageId; label: string; icon: typeof LayoutDashboard
 const PAGE_TITLES: Record<PageId, string> = {
   dashboard: 'Dashboard',
   records: 'Attendance Records',
+  anomalies: 'Attendance Anomaly Center',
   processor: 'Attendance Processor',
   cfs: 'CFS Integration',
   reports: 'Cutoff Reports',
   'ot-forms': 'OT Forms',
+  exports: 'Export History',
   calendar: 'Attendance Calendar',
   settings: 'Settings',
   account: 'My Account',
@@ -78,9 +91,26 @@ export function SidebarLayout({
   onLogout,
   username,
   email,
+  isAdmin = false,
+  onOpenAdmin,
+  refreshKey = 0,
   children,
 }: SidebarLayoutProps) {
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [mobileOpen]);
 
   const handleSelectPage = (page: PageId) => {
     onNavigate(page);
@@ -170,6 +200,7 @@ export function SidebarLayout({
               <button
                 key={item.id}
                 type="button"
+                aria-current={active ? 'page' : undefined}
                 onClick={() => handleSelectPage(item.id)}
                 title={collapsed ? item.label : undefined}
                 className={`group w-full flex items-center py-2.5 rounded-lg text-sm font-medium cursor-pointer whitespace-nowrap overflow-hidden transition-[background-color,color,padding,gap,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
@@ -215,6 +246,28 @@ export function SidebarLayout({
             </div>
           </div>
 
+          {isAdmin && onOpenAdmin && (
+            <button
+              type="button"
+              onClick={onOpenAdmin}
+              title="Admin Console"
+              className={`group w-full mb-1 flex items-center py-2 rounded-lg text-sm font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 cursor-pointer whitespace-nowrap overflow-hidden transition-[background-color,color,padding,gap,transform] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                collapsed ? 'justify-center px-0 gap-0' : 'px-3 gap-3'
+              }`}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span
+                className={`overflow-hidden transition-all duration-200 ease-out ${
+                  collapsed
+                    ? 'max-w-0 opacity-0 -translate-x-2 pointer-events-none'
+                    : 'max-w-[140px] opacity-100 translate-x-0'
+                }`}
+              >
+                Admin Console
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onLogout}
@@ -252,6 +305,9 @@ export function SidebarLayout({
           aria-hidden="true"
         />
         <aside
+          role="dialog"
+          aria-modal={mobileOpen}
+          aria-label="Mobile navigation menu"
           className={`relative z-10 w-72 max-w-[85vw] h-dvh flex flex-col bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 shadow-xl transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
             mobileOpen ? 'translate-x-0' : '-translate-x-full'
           }`}
@@ -280,8 +336,9 @@ export function SidebarLayout({
                 <button
                   key={item.id}
                   type="button"
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => handleSelectPage(item.id)}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium cursor-pointer ${
+                  className={`w-full flex items-center gap-3 px-3 py-2.5 min-h-[42px] rounded-lg text-sm font-medium cursor-pointer ${
                     active
                       ? 'bg-teal-700 text-white'
                       : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -300,6 +357,19 @@ export function SidebarLayout({
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">{email}</p>
             </div>
+            {isAdmin && onOpenAdmin && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileOpen(false);
+                  onOpenAdmin();
+                }}
+                className="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-teal-950/50 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>Admin Console</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onLogout}
@@ -339,6 +409,8 @@ export function SidebarLayout({
           </div>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <NotificationBell refreshKey={refreshKey} onNavigate={handleSelectPage} />
+
             <button
               type="button"
               onClick={onToggleTheme}

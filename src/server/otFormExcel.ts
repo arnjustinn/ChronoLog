@@ -8,6 +8,7 @@ import {
   formatShortSheetName,
   type EvaluatedOtFormRow,
 } from '../shared/otFormEngine.ts';
+import { sanitizeExcelCell } from './excelParser.ts';
 
 export const DEFAULT_SUPERVISOR_NAME = 'Gilbert Dioquino';
 
@@ -184,7 +185,7 @@ function renderScheduleRequestBlock(
   cellAt('C', 5).alignment = { vertical: 'middle' };
 
   merge('E', 5, 'H', 5);
-  cellAt('E', 5).value = meta.employeeName || '';
+  cellAt('E', 5).value = sanitizeExcelCell(meta.employeeName || '');
   cellAt('E', 5).font = FONT_REGULAR;
   cellAt('E', 5).alignment = { horizontal: 'center', vertical: 'middle' };
   setBottomLine(ws, r(5), 5, 8);
@@ -207,7 +208,7 @@ function renderScheduleRequestBlock(
   cellAt('C', 6).alignment = { vertical: 'middle' };
 
   merge('E', 6, 'H', 6);
-  cellAt('E', 6).value = meta.position || '';
+  cellAt('E', 6).value = sanitizeExcelCell(meta.position || '');
   cellAt('E', 6).font = FONT_REGULAR;
   cellAt('E', 6).alignment = { horizontal: 'center', vertical: 'middle' };
   setBottomLine(ws, r(6), 5, 8);
@@ -348,8 +349,9 @@ function renderScheduleRequestBlock(
   cellAt('K', 15).font = FONT_BOLD;
 
   merge('K', 16, 'P', 16);
-  cellAt('K', 16).value =
-    kind === 'rdot' ? meta.rdotPurpose : row.autoOtPurpose || meta.otPurpose;
+  cellAt('K', 16).value = sanitizeExcelCell(
+    kind === 'rdot' ? meta.rdotPurpose : row.autoOtPurpose || meta.otPurpose,
+  );
   cellAt('K', 16).alignment = { horizontal: 'center', vertical: 'middle' };
   setBottomLine(ws, r(16), 11, 16);
 
@@ -362,7 +364,7 @@ function renderScheduleRequestBlock(
   cellAt('K', 18).alignment = { vertical: 'middle' };
 
   merge('K', 19, 'P', 19);
-  cellAt('K', 19).value = meta.actualJobDone || '';
+  cellAt('K', 19).value = sanitizeExcelCell(meta.actualJobDone || '');
   cellAt('K', 19).alignment = { horizontal: 'center', vertical: 'middle' };
   setBottomLine(ws, r(19), 11, 16);
 
@@ -491,7 +493,7 @@ function renderScheduleRequestBlock(
   cellAt('N', 33).alignment = { vertical: 'middle' };
 
   merge('C', 34, 'E', 34);
-  cellAt('C', 34).value = meta.employeeName || '';
+  cellAt('C', 34).value = sanitizeExcelCell(meta.employeeName || '');
   cellAt('C', 34).alignment = { horizontal: 'center', vertical: 'bottom' };
   setBottomLine(ws, r(34), 3, 5);
 
@@ -554,8 +556,20 @@ function populateSummarySheet(
   t.alignment = { horizontal: 'center', vertical: 'middle' };
   ws.getRow(1).height = 24;
 
-  ws.addRow(['Employee Name:', meta.employeeName || '—', '', 'Position:', meta.position || '—']);
-  ws.addRow(['Cutoff Period:', cutoffLabel, '', 'Date Range:', `${startDate} to ${endDate}`]);
+  ws.addRow([
+    'Employee Name:',
+    sanitizeExcelCell(meta.employeeName || '—'),
+    '',
+    'Position:',
+    sanitizeExcelCell(meta.position || '—'),
+  ]);
+  ws.addRow([
+    'Cutoff Period:',
+    sanitizeExcelCell(cutoffLabel),
+    '',
+    'Date Range:',
+    `${startDate} to ${endDate}`,
+  ]);
   ws.addRow([
     'Date Filed:',
     formatLongDate(meta.dateFiled),
@@ -623,7 +637,7 @@ function populateSummarySheet(
               : '—',
             Number((r.eveningOt.minutes / 60).toFixed(2)),
             0,
-            r.autoOtPurpose || meta.otPurpose,
+            sanitizeExcelCell(r.autoOtPurpose || meta.otPurpose),
           ])
         : ws.addRow([
             formatLongDate(r.workDate),
@@ -633,7 +647,7 @@ function populateSummarySheet(
             formatTimeDisplay(r.timeOut),
             Number(formatMinutesDecimal(r.restDayRenderedMinutes)),
             Number(formatMinutesDecimal(r.restDayCreditedMinutes)),
-            meta.rdotPurpose,
+            sanitizeExcelCell(meta.rdotPurpose),
             r.status,
           ]);
 

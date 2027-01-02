@@ -22,6 +22,8 @@ import {
   formatMinutesShort,
   formatTimeDisplay,
   getTodayManilaDate,
+  resolveScheduledTimesForDate,
+  SHIFT_PRESETS,
   type WorkScheduleConfig,
 } from '../shared/attendanceEngine';
 
@@ -982,6 +984,13 @@ export function AttendanceProcessorView({
       {inspectRowIdx !== null && previewRows[inspectRowIdx] && (() => {
         const row = previewRows[inspectRowIdx];
         const hasCustomSchedule = Boolean(row.scheduledTimeIn || row.scheduledTimeOut);
+        const resolved = resolveScheduledTimesForDate(
+          row.workDate,
+          schedule,
+          row.scheduledTimeIn,
+          row.scheduledTimeOut,
+        );
+        const baseDaySched = resolveScheduledTimesForDate(row.workDate, schedule);
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50">
             <div className="w-full max-w-lg rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
@@ -1008,7 +1017,7 @@ export function AttendanceProcessorView({
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         {hasCustomSchedule
                           ? 'Using custom schedule override for this shift.'
-                          : `Default schedule: ${formatHHmmDisplay(schedule.regularTimeIn)} – ${formatHHmmDisplay(schedule.regularTimeOut)}`}
+                          : `${baseDaySched.source === 'weekday' ? 'Weekday schedule' : 'Default schedule'}: ${formatHHmmDisplay(baseDaySched.timeIn)} – ${formatHHmmDisplay(baseDaySched.timeOut)}`}
                       </p>
                     </div>
                     {hasCustomSchedule && (
@@ -1023,9 +1032,30 @@ export function AttendanceProcessorView({
                         className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0"
                       >
                         <RotateCcw className="w-3 h-3" />
-                        <span>Reset to Default</span>
+                        <span>Reset to Schedule</span>
                       </button>
                     )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {SHIFT_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          handleEditPreviewField(inspectRowIdx, {
+                            scheduledTimeIn: preset.timeIn,
+                            scheduledTimeOut: preset.timeOut,
+                          })
+                        }
+                        className={`px-2 py-1 rounded border text-[11px] font-mono cursor-pointer ${
+                          resolved.timeIn === preset.timeIn && resolved.timeOut === preset.timeOut
+                            ? 'bg-teal-700 border-teal-700 text-white'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <label className="block space-y-1">
@@ -1034,7 +1064,7 @@ export function AttendanceProcessorView({
                       </span>
                       <input
                         type="time"
-                        value={row.scheduledTimeIn ?? schedule.regularTimeIn}
+                        value={resolved.timeIn}
                         onChange={(e) =>
                           handleEditPreviewField(inspectRowIdx, {
                             scheduledTimeIn: e.target.value || null,
@@ -1049,7 +1079,7 @@ export function AttendanceProcessorView({
                       </span>
                       <input
                         type="time"
-                        value={row.scheduledTimeOut ?? schedule.regularTimeOut}
+                        value={resolved.timeOut}
                         onChange={(e) =>
                           handleEditPreviewField(inspectRowIdx, {
                             scheduledTimeOut: e.target.value || null,

@@ -10,8 +10,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   RotateCcw,
+  Lock,
+  History,
 } from 'lucide-react';
-import { api, type AttendanceRecord, type RawAttendanceLog } from '../lib/api';
+import {
+  api,
+  type AttendanceRecord,
+  type AttendanceRevisionItem,
+  type RawAttendanceLog,
+} from '../lib/api';
 import {
   formatDateDisplay,
   formatHHmmDisplay,
@@ -19,6 +26,8 @@ import {
   formatTimeDisplay,
   getCutoffForDate,
   getTodayManilaDate,
+  resolveScheduledTimesForDate,
+  SHIFT_PRESETS,
   shiftCutoff,
   type WorkScheduleConfig,
 } from '../shared/attendanceEngine';
@@ -79,6 +88,9 @@ export function AttendanceRecordsView({
   const [detailData, setDetailData] = useState<{
     record: AttendanceRecord;
     rawLogs: RawAttendanceLog[];
+    revisions: AttendanceRevisionItem[];
+    isCutoffLocked: boolean;
+    lockedCutoffLabel: string | null;
   } | null>(null);
   const [editTarget, setEditTarget] = useState<AttendanceRecord | 'new' | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<AttendanceRecord | null>(null);
@@ -91,6 +103,7 @@ export function AttendanceRecordsView({
   const [formSchedOut, setFormSchedOut] = useState('');
   const [formRestDay, setFormRestDay] = useState<'auto' | 'yes' | 'no'>('auto');
   const [formNotes, setFormNotes] = useState('');
+  const [formReason, setFormReason] = useState('');
   const [saving, setSaving] = useState(false);
 
   const loadRecords = async () => {
@@ -155,10 +168,17 @@ export function AttendanceRecordsView({
     setFormSchedOut('');
     setFormRestDay('auto');
     setFormNotes('');
+    setFormReason('');
     setEditTarget('new');
   };
 
   const openEditModal = (rec: AttendanceRecord) => {
+    if (rec.isCutoffLocked) {
+      setError(
+        `Payroll cutoff ${rec.lockedCutoffLabel ? `"${rec.lockedCutoffLabel}"` : ''} is finalized and locked. Ask an administrator to unlock it before editing.`,
+      );
+      return;
+    }
     setFormDate(rec.workDate);
     setFormTimeIn(rec.timeIn ? rec.timeIn.slice(0, 16) : '');
     setFormTimeOut(rec.timeOut ? rec.timeOut.slice(0, 16) : '');
@@ -166,6 +186,7 @@ export function AttendanceRecordsView({
     setFormSchedOut(rec.scheduledTimeOut ?? '');
     setFormRestDay(rec.isRestDay ? 'yes' : 'no');
     setFormNotes(rec.notes ?? '');
+    setFormReason('');
     setEditTarget(rec);
   };
 
@@ -192,6 +213,7 @@ export function AttendanceRecordsView({
         scheduledTimeOut: formSchedOut || null,
         isRestDayOverride: formRestDay === 'auto' ? undefined : formRestDay === 'yes',
         notes: formNotes,
+        reason: formReason.trim() || undefined,
       };
       if (editTarget === 'new') {
         await api.createManualAttendance(payload);
@@ -425,13 +447,22 @@ export function AttendanceRecordsView({
                     className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
                   >
                     <td className="py-3 px-5 whitespace-nowrap">
-                      <div>
+                      <div className="flex items-center gap-1.5">
                         <span className="font-medium text-slate-900 dark:text-slate-100">
                           {formatDateDisplay(rec.workDate)}
                         </span>
                         {rec.isOvernight && (
-                          <span className="ml-1.5 text-xs text-slate-500 dark:text-slate-400">
+                          <span className="text-xs text-slate-500 dark:text-slate-400">
                             · Overnight
+                          </span>
+                        )}
+                        {rec.isCutoffLocked && (
+                          <span
+                            title={`Cutoff finalized (${rec.lockedCutoffLabel ?? 'Locked'})`}
+                            className="inline-flex items-center gap-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+                          >
+                            <Lock className="w-3 h-3" />
+                            <span>Locked</span>
                           </span>
                         )}
                       </div>
@@ -476,7 +507,7 @@ export function AttendanceRecordsView({
                       <button
                         type="button"
                         onClick={() => openDetails(rec)}
-                        title="View details & raw logs"
+                        title="View details, raw logs & change history"
                         className="p-1.5 rounded-md text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                       >
                         <Eye className="w-4 h-4" />
@@ -484,16 +515,26 @@ export function AttendanceRecordsView({
                       <button
                         type="button"
                         onClick={() => openEditModal(rec)}
-                        title="Edit & recalculate"
-                        className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        disabled={Boolean(rec.isCutoffLocked)}
+                        title={
+                          rec.isCutoffLocked
+                            ? 'Cutoff is finalized and locked'
+                            : 'Edit & recalculate'
+                        }
+                        className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                       >
                         <Pencil className="w-4 h-4" />
                       </button>
                       <button
                         type="button"
                         onClick={() => setDeleteTarget(rec)}
-                        title="Delete record"
-                        className="p-1.5 rounded-md text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        disabled={Boolean(rec.isCutoffLocked)}
+                        title={
+                          rec.isCutoffLocked
+                            ? 'Cutoff is finalized and locked'
+                            : 'Delete record'
+                        }
+                        className="p-1.5 rounded-md text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -577,71 +618,112 @@ export function AttendanceRecordsView({
               </div>
 
               {/* Per-Shift Supposed Schedule Override */}
-              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      Supposed Schedule (Optional Shift Override)
-                    </p>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {formSchedIn || formSchedOut
-                        ? 'Custom supposed schedule applied to this shift.'
-                        : `Default: ${formatHHmmDisplay(schedule.regularTimeIn)} – ${formatHHmmDisplay(schedule.regularTimeOut)}`}
-                    </p>
+              {(() => {
+                const baseDaySched = resolveScheduledTimesForDate(formDate || getTodayManilaDate(), schedule);
+                const activeIn = formSchedIn || baseDaySched.timeIn;
+                const activeOut = formSchedOut || baseDaySched.timeOut;
+                return (
+                  <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          Supposed Schedule (Optional Shift Override)
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {formSchedIn || formSchedOut
+                            ? 'Custom supposed schedule applied to this shift.'
+                            : `${baseDaySched.source === 'weekday' ? 'Weekday schedule' : 'Default'}: ${formatHHmmDisplay(baseDaySched.timeIn)} – ${formatHHmmDisplay(baseDaySched.timeOut)}`}
+                        </p>
+                      </div>
+                      {(formSchedIn || formSchedOut) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormSchedIn('');
+                            setFormSchedOut('');
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Use Schedule</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SHIFT_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => {
+                            setFormSchedIn(preset.timeIn);
+                            setFormSchedOut(preset.timeOut);
+                          }}
+                          className={`px-2 py-1 rounded border text-[11px] font-mono cursor-pointer ${
+                            activeIn === preset.timeIn && activeOut === preset.timeOut
+                              ? 'bg-teal-700 border-teal-700 text-white'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                          Supposed Time In
+                        </span>
+                        <input
+                          type="time"
+                          value={activeIn}
+                          onChange={(e) => setFormSchedIn(e.target.value)}
+                          className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono tabular-nums"
+                        />
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                          Supposed Time Out
+                        </span>
+                        <input
+                          type="time"
+                          value={activeOut}
+                          onChange={(e) => setFormSchedOut(e.target.value)}
+                          className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono tabular-nums"
+                        />
+                      </label>
+                    </div>
                   </div>
-                  {(formSchedIn || formSchedOut) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormSchedIn('');
-                        setFormSchedOut('');
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer shrink-0"
-                    >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Use Default</span>
-                    </button>
-                  )}
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                      Supposed Time In
-                    </span>
-                    <input
-                      type="time"
-                      value={formSchedIn || schedule.regularTimeIn}
-                      onChange={(e) => setFormSchedIn(e.target.value)}
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono tabular-nums"
-                    />
-                  </label>
-                  <label className="block space-y-1">
-                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                      Supposed Time Out
-                    </span>
-                    <input
-                      type="time"
-                      value={formSchedOut || schedule.regularTimeOut}
-                      onChange={(e) => setFormSchedOut(e.target.value)}
-                      className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono tabular-nums"
-                    />
-                  </label>
-                </div>
+                );
+              })()}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Notes</span>
+                  <input
+                    type="text"
+                    value={formNotes}
+                    onChange={(e) => setFormNotes(e.target.value)}
+                    placeholder="Optional remark"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </label>
+
+                <label className="block space-y-1.5">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Reason for Change (Revision Log)
+                  </span>
+                  <input
+                    type="text"
+                    value={formReason}
+                    onChange={(e) => setFormReason(e.target.value)}
+                    placeholder="e.g. Corrected missed biometric punch"
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </label>
               </div>
 
-              <label className="block space-y-1.5">
-                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">Notes</span>
-                <input
-                  type="text"
-                  value={formNotes}
-                  onChange={(e) => setFormNotes(e.target.value)}
-                  placeholder="Optional remark or adjustment note"
-                  className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </label>
-
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Working hours, overtime, undertime, late minutes, and payroll cutoff assignment are automatically recalculated using this shift&apos;s supposed schedule.
+                Working hours, overtime, undertime, late minutes, and payroll cutoff assignment are automatically recalculated and logged in your attendance revision history.
               </p>
 
               <div className="flex items-center justify-end gap-2.5 pt-2">
@@ -698,20 +780,24 @@ export function AttendanceRecordsView({
                 </div>
                 <div>
                   <span className="text-slate-500">Supposed Schedule</span>
-                  <p className="font-mono font-medium text-slate-900 dark:text-white mt-0.5">
-                    {formatHHmmDisplay(
-                      detailData.record.scheduledTimeIn ?? schedule.regularTimeIn,
-                    )}{' '}
-                    –{' '}
-                    {formatHHmmDisplay(
-                      detailData.record.scheduledTimeOut ?? schedule.regularTimeOut,
-                    )}
-                    {(detailData.record.scheduledTimeIn || detailData.record.scheduledTimeOut) && (
-                      <span className="block font-sans text-[10px] text-teal-700 dark:text-teal-400">
-                        Custom shift override
-                      </span>
-                    )}
-                  </p>
+                  {(() => {
+                    const eff = resolveScheduledTimesForDate(
+                      detailData.record.workDate,
+                      schedule,
+                      detailData.record.scheduledTimeIn,
+                      detailData.record.scheduledTimeOut,
+                    );
+                    return (
+                      <p className="font-mono font-medium text-slate-900 dark:text-white mt-0.5">
+                        {formatHHmmDisplay(eff.timeIn)} – {formatHHmmDisplay(eff.timeOut)}
+                        {eff.source !== 'default' && (
+                          <span className="block font-sans text-[10px] text-teal-700 dark:text-teal-400">
+                            {eff.source === 'record' ? 'Custom shift override' : 'Weekday schedule'}
+                          </span>
+                        )}
+                      </p>
+                    );
+                  })()}
                 </div>
                 <div>
                   <span className="text-slate-500">Source</span>
@@ -771,6 +857,16 @@ export function AttendanceRecordsView({
                 </div>
               )}
 
+              {detailData.isCutoffLocked && (
+                <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 flex items-center gap-2 text-amber-800 dark:text-amber-300">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>
+                    Finalized under locked cutoff <strong>{detailData.lockedCutoffLabel}</strong>. Ask an
+                    administrator to unlock the cutoff before making changes.
+                  </span>
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <p className="font-semibold text-slate-700 dark:text-slate-300">
                   Preserved Raw Attendance Logs ({detailData.rawLogs.length})
@@ -778,7 +874,7 @@ export function AttendanceRecordsView({
                 {detailData.rawLogs.length === 0 ? (
                   <p className="text-slate-500">No raw timestamps stored for this shift.</p>
                 ) : (
-                  <ul className="space-y-1 font-mono bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800 max-h-40 overflow-y-auto">
+                  <ul className="space-y-1 font-mono bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800 max-h-32 overflow-y-auto">
                     {detailData.rawLogs.map((log) => (
                       <li key={log.id} className="text-slate-700 dark:text-slate-300">
                         {log.rawTimestamp} <span className="text-slate-400">({log.parsedIso})</span>
@@ -788,18 +884,72 @@ export function AttendanceRecordsView({
                 )}
               </div>
 
+              {/* Immutable Attendance Revision History */}
+              <div className="space-y-1.5">
+                <p className="font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                  <History className="w-3.5 h-3.5 text-teal-700 dark:text-teal-400" />
+                  <span>Change History ({detailData.revisions.length})</span>
+                </p>
+                {detailData.revisions.length === 0 ? (
+                  <p className="text-slate-500">No recorded modifications yet for this date.</p>
+                ) : (
+                  <ul className="space-y-2 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg border border-slate-200 dark:border-slate-800 max-h-44 overflow-y-auto">
+                    {detailData.revisions.map((rev) => {
+                      const prevSnap = rev.previousValues
+                        ? (JSON.parse(rev.previousValues) as Record<string, unknown>)
+                        : null;
+                      const nextSnap = rev.newValues
+                        ? (JSON.parse(rev.newValues) as Record<string, unknown>)
+                        : null;
+                      return (
+                        <li
+                          key={rev.id}
+                          className="border-b last:border-b-0 border-slate-200 dark:border-slate-800 pb-2 last:pb-0 space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold capitalize text-slate-800 dark:text-slate-200">
+                              {rev.action.replace('_', ' ')} · {rev.actorEmail}
+                            </span>
+                            <span className="font-mono text-[10px] text-slate-400">
+                              {new Date(rev.createdAt).toLocaleString()}
+                            </span>
+                          </div>
+                          {rev.reason && (
+                            <p className="text-slate-600 dark:text-slate-400">
+                              Reason: {rev.reason}
+                            </p>
+                          )}
+                          {(prevSnap || nextSnap) && (
+                            <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {prevSnap
+                                ? `${formatTimeDisplay(String(prevSnap.timeIn ?? ''))}–${formatTimeDisplay(String(prevSnap.timeOut ?? ''))} (${formatMinutesShort(Number(prevSnap.workingMinutes ?? 0))})`
+                                : 'None'}{' '}
+                              →{' '}
+                              {nextSnap
+                                ? `${formatTimeDisplay(String(nextSnap.timeIn ?? ''))}–${formatTimeDisplay(String(nextSnap.timeOut ?? ''))} (${formatMinutesShort(Number(nextSnap.workingMinutes ?? 0))})`
+                                : 'Deleted'}
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+
               <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <button
                   type="button"
+                  disabled={detailData.isCutoffLocked}
                   onClick={() => {
                     const rec = detailData.record;
                     setDetailData(null);
                     openEditModal(rec);
                   }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-medium cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer"
                 >
                   <Pencil className="w-3.5 h-3.5" />
-                  <span>Edit Schedule / Log</span>
+                  <span>{detailData.isCutoffLocked ? 'Locked by Admin' : 'Edit Schedule / Log'}</span>
                 </button>
               </div>
             </div>

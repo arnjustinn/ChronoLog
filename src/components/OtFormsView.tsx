@@ -35,6 +35,8 @@ import {
 interface OtFormsViewProps {
   firstCutoffEnd: number;
   defaultEmployeeName: string;
+  defaultPosition?: string;
+  defaultSupervisor?: string;
   schedule: WorkScheduleConfig;
   refreshKey: number;
 }
@@ -53,11 +55,16 @@ interface StoredFormMeta {
 const FIXED_SUPERVISOR_NAME = 'Gilbert Dioquino';
 const META_STORAGE_KEY = 'chronolog_ot_form_meta_v2';
 
-function loadStoredMeta(defaultEmployeeName: string): StoredFormMeta {
+function loadStoredMeta(
+  defaultEmployeeName: string,
+  defaultPosition?: string,
+  defaultSupervisor?: string,
+): StoredFormMeta {
+  const effectiveSupervisor = defaultSupervisor?.trim() || FIXED_SUPERVISOR_NAME;
   const defaults: StoredFormMeta = {
     employeeName: defaultEmployeeName,
-    position: '',
-    supervisorName: FIXED_SUPERVISOR_NAME,
+    position: defaultPosition?.trim() || '',
+    supervisorName: effectiveSupervisor,
     otPurpose: 'Need AM Support',
     rdotPurpose: 'Due to understaff',
     actualJobDone: '',
@@ -72,8 +79,11 @@ function loadStoredMeta(defaultEmployeeName: string): StoredFormMeta {
         typeof parsed.employeeName === 'string' && parsed.employeeName.trim()
           ? parsed.employeeName
           : defaults.employeeName,
-      position: typeof parsed.position === 'string' ? parsed.position : defaults.position,
-      supervisorName: FIXED_SUPERVISOR_NAME,
+      position:
+        typeof parsed.position === 'string' && parsed.position.trim()
+          ? parsed.position
+          : defaults.position,
+      supervisorName: effectiveSupervisor,
       otPurpose: 'Need AM Support',
       rdotPurpose:
         typeof parsed.rdotPurpose === 'string' && parsed.rdotPurpose.trim()
@@ -96,6 +106,8 @@ function formatDecimalHours(minutes: number): string {
 export function OtFormsView({
   firstCutoffEnd,
   defaultEmployeeName,
+  defaultPosition,
+  defaultSupervisor,
   schedule,
   refreshKey,
 }: OtFormsViewProps) {
@@ -107,7 +119,9 @@ export function OtFormsView({
   const [endDate, setEndDate] = useState<string>(initialCutoff.endDate);
   const [isCustomRange, setIsCustomRange] = useState<boolean>(false);
 
-  const [meta, setMeta] = useState<StoredFormMeta>(() => loadStoredMeta(defaultEmployeeName));
+  const [meta, setMeta] = useState<StoredFormMeta>(() =>
+    loadStoredMeta(defaultEmployeeName, defaultPosition, defaultSupervisor),
+  );
   const [dateFiled, setDateFiled] = useState<string>(() =>
     getFilingDateAfterCutoff(initialCutoff.endDate),
   );
@@ -581,22 +595,28 @@ export function OtFormsView({
 
           <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1">
             <span>
-              Schedule:{' '}
+              Default Shift:{' '}
               <strong className="font-mono text-slate-700 dark:text-slate-200">
                 {formatHHmmDisplay(schedule.regularTimeIn)} –{' '}
                 {formatHHmmDisplay(schedule.regularTimeOut)}
               </strong>
+              {Object.keys(schedule.dailySchedules ?? {}).length > 0 && (
+                <span className="ml-1.5 text-teal-700 dark:text-teal-400 font-medium">
+                  (+{Object.keys(schedule.dailySchedules ?? {}).length} custom weekday shift
+                  {Object.keys(schedule.dailySchedules ?? {}).length === 1 ? '' : 's'})
+                </span>
+              )}
             </span>
             <span>
               Morning OT:{' '}
               <strong className="font-mono text-slate-700 dark:text-slate-200">
-                In &le; 8:30 AM &rarr; 8:30 AM–10:00 AM (1.5h)
+                In &le; Shift &minus; 2h &rarr; 1.5h
               </strong>
             </span>
             <span>
               Evening OT:{' '}
               <strong className="font-mono text-slate-700 dark:text-slate-200">
-                Out &ge; 11:00 PM &rarr; 9:00 PM–11:00 PM (2h)
+                Out &ge; Shift + 2h &rarr; 2h
               </strong>
             </span>
           </div>

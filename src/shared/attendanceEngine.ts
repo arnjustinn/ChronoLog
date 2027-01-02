@@ -1,3 +1,11 @@
+export interface DailyShiftWindow {
+  timeIn: string; // HH:mm e.g. "08:00"
+  timeOut: string; // HH:mm e.g. "18:30"
+}
+
+/** Optional per-weekday shift overrides keyed by JS weekday string "0" (Sun) .. "6" (Sat) */
+export type DailyScheduleMap = Partial<Record<string, DailyShiftWindow>>;
+
 export interface WorkScheduleConfig {
   regularTimeIn: string; // HH:mm e.g. "10:30"
   regularTimeOut: string; // HH:mm e.g. "21:00"
@@ -10,8 +18,15 @@ export interface WorkScheduleConfig {
   enableAfterScheduleOt: boolean;
   restDayMaxOtMinutes: number; // default 480 (8h)
   restDays: number[]; // JS weekday indices: 0=Sun..6=Sat
+  dailySchedules?: DailyScheduleMap;
   overnightCutoffHour: number; // default 6 (6:00 AM)
 }
+
+export const SHIFT_PRESETS: Array<{ label: string; timeIn: string; timeOut: string }> = [
+  { label: '8:00 AM – 6:30 PM', timeIn: '08:00', timeOut: '18:30' },
+  { label: '10:30 AM – 9:00 PM', timeIn: '10:30', timeOut: '21:00' },
+  { label: '9:00 AM – 6:00 PM', timeIn: '09:00', timeOut: '18:00' },
+];
 
 export const DEFAULT_WORK_SCHEDULE: WorkScheduleConfig = {
   regularTimeIn: '10:30',
@@ -25,6 +40,7 @@ export const DEFAULT_WORK_SCHEDULE: WorkScheduleConfig = {
   enableAfterScheduleOt: true,
   restDayMaxOtMinutes: 480,
   restDays: [0, 6],
+  dailySchedules: {},
   overnightCutoffHour: 6,
 };
 
@@ -129,6 +145,73 @@ export function parseRestDaysString(csv: string | number[]): number[] {
     .split(',')
     .map((s) => Number(s.trim()))
     .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+}
+
+const HHMM_RE = /^\d{2}:\d{2}$/;
+
+export function parseDailySchedules(input: unknown): DailyScheduleMap {
+  if (!input) return {};
+  let obj: unknown = input;
+  if (typeof input === 'string') {
+    try {
+      obj = JSON.parse(input);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const result: DailyScheduleMap = {};
+  for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
+    const dow = Number(key);
+    if (!Number.isInteger(dow) || dow < 0 || dow > 6) continue;
+    if (!val || typeof val !== 'object') continue;
+    const tIn = typeof (val as { timeIn?: unknown }).timeIn === 'string'
+      ? (val as { timeIn: string }).timeIn.trim()
+      : '';
+    const tOut = typeof (val as { timeOut?: unknown }).timeOut === 'string'
+      ? (val as { timeOut: string }).timeOut.trim()
+      : '';
+    if (HHMM_RE.test(tIn) && HHMM_RE.test(tOut)) {
+      result[String(dow)] = { timeIn: tIn, timeOut: tOut };
+    }
+  }
+  return result;
+}
+
+/**
+ * Resolves the effective scheduled Time In & Time Out for a specific workDate.
+ * Precedence:
+ * 1. Explicit per-record shift override (overrideIn / overrideOut)
+ * 2. Configured per-weekday shift (schedule.dailySchedules[weekday]) — regular workdays only
+ * 3. Default global schedule (schedule.regularTimeIn / schedule.regularTimeOut)
+ *
+ * Confirmed business rule: Rest Day OT (isRestDay = true) automatically uses the employee's
+ * default schedule unless a per-record override is explicitly set.
+ */
+export function resolveScheduledTimesForDate(
+  workDate: string,
+  schedule: WorkScheduleConfig,
+  overrideIn?: string | null,
+  overrideOut?: string | null,
+  isRestDay = false,
+): {
+  timeIn: string;
+  timeOut: string;
+  source: 'record' | 'weekday' | 'default';
+} {
+  const weekday = dayOfWeekFromDateStr(workDate);
+  const daySched = isRestDay ? undefined : schedule.dailySchedules?.[String(weekday)];
+  const cleanIn = overrideIn?.trim() || null;
+  const cleanOut = overrideOut?.trim() || null;
+
+  const baseIn = daySched?.timeIn ?? schedule.regularTimeIn;
+  const baseOut = daySched?.timeOut ?? schedule.regularTimeOut;
+
+  return {
+    timeIn: cleanIn ?? baseIn,
+    timeOut: cleanOut ?? baseOut,
+    source: cleanIn || cleanOut ? 'record' : daySched ? 'weekday' : 'default',
+  };
 }
 
 export function daysInMonth(year: number, month: number): number {
@@ -516,10 +599,15 @@ export function calculateAttendanceMetrics(
   const outRel = outEpoch - baseMidnight; // > 1440 if overnight
   const isOvernight = timeOut.slice(0, 10) !== workDate;
 
-  const effectiveRegInStr = scheduledTimeIn ?? schedule.regularTimeIn;
-  const effectiveRegOutStr = scheduledTimeOut ?? schedule.regularTimeOut;
-  const regIn = parseTimeToMinutes(effectiveRegInStr);
-  let regOut = parseTimeToMinutes(effectiveRegOutStr);
+  const resolvedSched = resolveScheduledTimesForDate(
+    workDate,
+    schedule,
+    scheduledTimeIn,
+    scheduledTimeOut,
+    isRestDay,
+  );
+  const regIn = parseTimeToMinutes(resolvedSched.timeIn);
+  let regOut = parseTimeToMinutes(resolvedSched.timeOut);
   if (regOut <= regIn) regOut += 1440; // support overnight regular schedules too
 
   const lunchStart = parseTimeToMinutes(schedule.lunchStart);
@@ -600,16 +688,17 @@ export function calculateAttendanceMetrics(
   const schedDeductedBreak = Math.min(schedLunchOverlap, schedule.unpaidBreakMinutes);
   const regularMinutes = Math.max(0, schedSpan - schedDeductedBreak);
 
-  // Undertime: when a custom shift schedule is set, compare against that shift's expected net duration;
-  // otherwise use the global requiredWorkingMinutes setting.
-  const hasCustomSchedule = Boolean(scheduledTimeIn || scheduledTimeOut);
+  // Undertime: when a custom shift or per-weekday schedule is active, compare against that shift's
+  // expected net duration (or global requiredWorkingMinutes if lower/default).
+  const hasCustomSchedule = resolvedSched.source !== 'default';
   const fullSchedLunchOverlap = Math.max(
     0,
     Math.min(regOut, lunchEnd) - Math.max(regIn, lunchStart),
   );
   const fullSchedBreak = Math.min(fullSchedLunchOverlap, schedule.unpaidBreakMinutes);
+  const fullSchedNetMinutes = Math.max(0, regOut - regIn - fullSchedBreak);
   const effectiveRequiredMinutes = hasCustomSchedule
-    ? Math.max(0, regOut - regIn - fullSchedBreak)
+    ? Math.min(schedule.requiredWorkingMinutes, fullSchedNetMinutes)
     : schedule.requiredWorkingMinutes;
   const undertimeMinutes = Math.max(0, effectiveRequiredMinutes - regularMinutes);
 
@@ -630,16 +719,16 @@ export function calculateAttendanceMetrics(
     scheduledTimeOut,
     isOvernight,
     isRestDay: false,
-    workingMinutes,
-    regularMinutes,
-    validOvertimeMinutes,
-    beforeScheduleOtMinutes,
-    afterScheduleOtMinutes,
+    workingMinutes: Math.max(0, Math.round(workingMinutes)),
+    regularMinutes: Math.max(0, Math.round(regularMinutes)),
+    validOvertimeMinutes: Math.max(0, Math.round(validOvertimeMinutes)),
+    beforeScheduleOtMinutes: Math.max(0, Math.round(beforeScheduleOtMinutes)),
+    afterScheduleOtMinutes: Math.max(0, Math.round(afterScheduleOtMinutes)),
     restDayMinutes: 0,
-    invalidOvertimeMinutes,
-    undertimeMinutes,
-    earlyOutMinutes,
-    lateMinutes,
+    invalidOvertimeMinutes: Math.max(0, Math.round(invalidOvertimeMinutes)),
+    undertimeMinutes: Math.max(0, Math.round(undertimeMinutes)),
+    earlyOutMinutes: Math.max(0, Math.round(earlyOutMinutes)),
+    lateMinutes: Math.max(0, Math.round(lateMinutes)),
     status,
     warnings,
     rawTimestamps,
@@ -648,7 +737,8 @@ export function calculateAttendanceMetrics(
 
 /**
  * Groups chronologically sorted raw attendance timestamps into work shifts
- * with intelligent overnight shift detection.
+ * with lookahead overnight shift detection, exact duplicate classification,
+ * and ambiguity flagging (never assigning one punch to two records).
  */
 export function processRawTimestamps(
   timestamps: ParsedTimestamp[],
@@ -659,25 +749,38 @@ export function processRawTimestamps(
   // Sort strictly chronologically
   const sorted = [...timestamps].sort((a, b) => a.epochMinutes - b.epochMinutes);
 
-  const regIn = parseTimeToMinutes(schedule.regularTimeIn);
-  const regOut = parseTimeToMinutes(schedule.regularTimeOut);
+  // Consider the earliest scheduled Time In across the week when guarding the overnight cutoff window
+  const allScheduledIns = [
+    parseTimeToMinutes(schedule.regularTimeIn),
+    ...Object.values(schedule.dailySchedules ?? {})
+      .filter((d): d is DailyShiftWindow => Boolean(d?.timeIn))
+      .map((d) => parseTimeToMinutes(d.timeIn)),
+  ];
+  const earliestRegIn = Math.min(...allScheduledIns);
   const overnightCutoffMin = Math.min(
     Math.max(schedule.overnightCutoffHour, 1) * 60,
-    Math.max(240, regIn - 120),
+    Math.max(240, earliestRegIn - 120),
   );
 
   interface ShiftBucket {
     workDate: string;
     punches: ParsedTimestamp[];
     hasOvernightPunch: boolean;
+    ambiguousWarnings: string[];
   }
 
   const buckets: ShiftBucket[] = [];
 
-  for (const ts of sorted) {
+  for (let idx = 0; idx < sorted.length; idx++) {
+    const ts = sorted[idx];
     const current = buckets[buckets.length - 1];
     if (!current) {
-      buckets.push({ workDate: ts.date, punches: [ts], hasOvernightPunch: false });
+      buckets.push({
+        workDate: ts.date,
+        punches: [ts],
+        hasOvernightPunch: false,
+        ambiguousWarnings: [],
+      });
       continue;
     }
 
@@ -694,59 +797,150 @@ export function processRawTimestamps(
 
     if (ts.date === nextCalendarDay) {
       const withinOvernightWindow = ts.minutesOfDay <= overnightCutoffMin;
-      const plausibleShiftLength = gapFromStartMin <= 20 * 60;
+      const plausibleShiftLength = gapFromStartMin <= 18 * 60;
 
       // If we already recorded a post-midnight punch, only keep tiny follow-up bounces (<= 30m)
       if (current.hasOvernightPunch) {
-        if (withinOvernightWindow && gapFromPrevMin <= 30 && plausibleShiftLength) {
+        if (withinOvernightWindow && gapFromPrevMin <= 30 && gapFromStartMin <= 20 * 60) {
           current.punches.push(ts);
           continue;
         }
-        buckets.push({ workDate: ts.date, punches: [ts], hasOvernightPunch: false });
+        buckets.push({
+          workDate: ts.date,
+          punches: [ts],
+          hasOvernightPunch: false,
+          ambiguousWarnings: [],
+        });
         continue;
       }
 
-      // If the previous punch was already a full evening clock-out (>= regOut - 60) AND
+      const currentSched = resolveScheduledTimesForDate(
+        current.workDate,
+        schedule,
+        null,
+        null,
+        schedule.restDays.includes(dayOfWeekFromDateStr(current.workDate)),
+      );
+      const currentRegOut = parseTimeToMinutes(currentSched.timeOut);
+      const distinctPrevCount = new Set(current.punches.map((p) => p.epochMinutes)).size;
+
+      // If the previous punch was already a full evening clock-out (>= that day's regOut - 60) AND
       // there's a >= 4-hour rest gap before an early-morning punch, treat as next day's early OT in.
       const prevAlreadyEveningOut =
-        current.punches.length >= 2 &&
-        prev.minutesOfDay >= regOut - 60 &&
+        distinctPrevCount >= 2 &&
+        prev.minutesOfDay >= currentRegOut - 60 &&
         gapFromPrevMin >= 240;
+
+      // Look ahead on ts.date to detect whether ts is actually a valid early-morning clock-in for ts.date
+      const nextDaySched = resolveScheduledTimesForDate(
+        ts.date,
+        schedule,
+        null,
+        null,
+        schedule.restDays.includes(dayOfWeekFromDateStr(ts.date)),
+      );
+      const nextDayRegIn = parseTimeToMinutes(nextDaySched.timeIn);
+      const sameDayFollowing = [];
+      for (let j = idx + 1; j < sorted.length && sorted[j].date === ts.date; j++) {
+        sameDayFollowing.push(sorted[j]);
+      }
+      const hasMorningInAfterThis = sameDayFollowing.some(
+        (p) => p.minutesOfDay > ts.minutesOfDay + 60 && p.minutesOfDay <= nextDayRegIn + 120,
+      );
+      const hasLaterShiftOutOnNextDay = sameDayFollowing.some(
+        (p) => p.minutesOfDay >= nextDayRegIn + 180,
+      );
+
+      // If ts is close to Day 2's shift start (within 2.5h before nextDayRegIn) AND Day 2 has a later
+      // clock-out with no separate morning clock-in after ts, it's likely Day 2's early OT Time In
+      // (while Day 1 missed its Time Out). Flag both shifts for manual review instead of silently pairing!
+      const looksLikeNextDayEarlyIn =
+        ts.minutesOfDay >= Math.max(0, nextDayRegIn - 150) &&
+        hasLaterShiftOutOnNextDay &&
+        !hasMorningInAfterThis;
+
+      if (withinOvernightWindow && !prevAlreadyEveningOut && looksLikeNextDayEarlyIn && gapFromStartMin <= 20 * 60) {
+        current.ambiguousWarnings.push(
+          `Ambiguous overnight boundary: ${formatTimeDisplay(ts.iso)} on ${ts.date} was treated as the next day's early Time In rather than a late overnight Time Out. Please verify.`,
+        );
+        buckets.push({
+          workDate: ts.date,
+          punches: [ts],
+          hasOvernightPunch: false,
+          ambiguousWarnings: [
+            `Ambiguous early-morning punch (${formatTimeDisplay(ts.iso)}) following an unclosed shift on ${current.workDate} — verify shift pairing.`,
+          ],
+        });
+        continue;
+      }
 
       if (withinOvernightWindow && plausibleShiftLength && !prevAlreadyEveningOut) {
         current.punches.push(ts);
         current.hasOvernightPunch = true;
+        if (gapFromStartMin > 16 * 60) {
+          current.ambiguousWarnings.push(
+            `Long overnight pairing (${formatMinutesShort(gapFromStartMin)}) with ${formatTimeDisplay(ts.iso)} on ${ts.date} — verify this was not the next day's Time In.`,
+          );
+        }
         continue;
       }
     }
 
-    buckets.push({ workDate: ts.date, punches: [ts], hasOvernightPunch: false });
+    buckets.push({
+      workDate: ts.date,
+      punches: [ts],
+      hasOvernightPunch: false,
+      ambiguousWarnings: [],
+    });
   }
 
   return buckets.map((bucket) => {
     const rawTimestamps = bucket.punches.map((p) => ({ raw: p.raw, iso: p.iso }));
-    const extraWarnings: string[] = [];
+    const extraWarnings: string[] = [...bucket.ambiguousWarnings];
 
-    if (bucket.punches.length === 1) {
-      const only = bucket.punches[0];
-      const distToIn = Math.abs(only.minutesOfDay - regIn);
-      const distToOut = Math.abs(only.minutesOfDay - regOut);
+    // Separate exact/near-instant duplicate punches (same ISO minute) while preserving all raw logs
+    const uniquePunches: ParsedTimestamp[] = [];
+    let exactDuplicateCount = 0;
+    for (const punch of bucket.punches) {
+      const prevUnique = uniquePunches[uniquePunches.length - 1];
+      if (prevUnique && punch.epochMinutes === prevUnique.epochMinutes) {
+        exactDuplicateCount++;
+        continue;
+      }
+      uniquePunches.push(punch);
+    }
+
+    if (exactDuplicateCount > 0) {
+      extraWarnings.push(
+        `${exactDuplicateCount} exact duplicate biometric timestamp${exactDuplicateCount > 1 ? 's' : ''} detected; original logs preserved.`,
+      );
+    }
+
+    if (uniquePunches.length === 1) {
+      const only = uniquePunches[0];
+      const isRest = schedule.restDays.includes(dayOfWeekFromDateStr(bucket.workDate));
+      const daySched = resolveScheduledTimesForDate(bucket.workDate, schedule, null, null, isRest);
+      const dayRegIn = parseTimeToMinutes(daySched.timeIn);
+      const dayRegOut = parseTimeToMinutes(daySched.timeOut);
+      const distToIn = Math.abs(only.minutesOfDay - dayRegIn);
+      const distToOut = Math.abs(only.minutesOfDay - dayRegOut);
       const treatAsTimeIn = distToIn <= distToOut;
+      extraWarnings.push('Only one distinct punch found for this shift — verify missing clock-in/out.');
       return calculateAttendanceMetrics(
         {
           workDate: bucket.workDate,
           timeIn: treatAsTimeIn ? only.iso : null,
           timeOut: treatAsTimeIn ? null : only.iso,
           rawTimestamps,
-          extraWarnings: ['Only one punch found for this shift — verify missing clock-in/out.'],
+          extraWarnings,
         },
         schedule,
       );
     }
 
-    if (bucket.punches.length > 2) {
+    if (uniquePunches.length > 2) {
       extraWarnings.push(
-        `${bucket.punches.length} timestamps grouped; earliest used as Time In and latest as Time Out.`,
+        `${uniquePunches.length} distinct timestamps grouped; earliest used as Time In and latest as final Time Out.`,
       );
     }
 
@@ -754,8 +948,8 @@ export function processRawTimestamps(
       extraWarnings.push('Overnight clock-out detected past midnight and paired with prior shift.');
     }
 
-    const first = bucket.punches[0];
-    const last = bucket.punches[bucket.punches.length - 1];
+    const first = uniquePunches[0];
+    const last = uniquePunches[uniquePunches.length - 1];
 
     return calculateAttendanceMetrics(
       {

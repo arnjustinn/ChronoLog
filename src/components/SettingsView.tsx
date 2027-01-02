@@ -1,7 +1,21 @@
 import { useState } from 'react';
-import { Sun, Moon, Save, CheckCircle2, AlertTriangle, ArrowRight, LogOut } from 'lucide-react';
+import {
+  Sun,
+  Moon,
+  Save,
+  CheckCircle2,
+  AlertTriangle,
+  ArrowRight,
+  LogOut,
+  RotateCcw,
+} from 'lucide-react';
 import { api, type CfsStatusData, type UserSettingsData } from '../lib/api';
-import type { WorkScheduleConfig } from '../shared/attendanceEngine';
+import {
+  formatHHmmDisplay,
+  SHIFT_PRESETS,
+  type DailyScheduleMap,
+  type WorkScheduleConfig,
+} from '../shared/attendanceEngine';
 
 interface SettingsViewProps {
   theme: 'light' | 'dark';
@@ -17,13 +31,13 @@ interface SettingsViewProps {
 }
 
 const WEEKDAYS = [
-  { idx: 0, label: 'Sun' },
-  { idx: 1, label: 'Mon' },
-  { idx: 2, label: 'Tue' },
-  { idx: 3, label: 'Wed' },
-  { idx: 4, label: 'Thu' },
-  { idx: 5, label: 'Fri' },
-  { idx: 6, label: 'Sat' },
+  { idx: 1, short: 'Mon', label: 'Monday' },
+  { idx: 2, short: 'Tue', label: 'Tuesday' },
+  { idx: 3, short: 'Wed', label: 'Wednesday' },
+  { idx: 4, short: 'Thu', label: 'Thursday' },
+  { idx: 5, short: 'Fri', label: 'Friday' },
+  { idx: 6, short: 'Sat', label: 'Saturday' },
+  { idx: 0, short: 'Sun', label: 'Sunday' },
 ];
 
 export function SettingsView({
@@ -38,7 +52,10 @@ export function SettingsView({
   onOpenAccount,
   onLogout,
 }: SettingsViewProps) {
-  const [form, setForm] = useState<WorkScheduleConfig>({ ...schedule });
+  const [form, setForm] = useState<WorkScheduleConfig>({
+    ...schedule,
+    dailySchedules: { ...(schedule.dailySchedules ?? {}) },
+  });
   const [recalcExisting, setRecalcExisting] = useState(true);
   const [firstCutoffEnd, setFirstCutoffEnd] = useState(settings.firstCutoffEnd);
   const [autoAssignCutoff, setAutoAssignCutoff] = useState(settings.autoAssignCutoff);
@@ -56,6 +73,32 @@ export function SettingsView({
         : [...prev.restDays, idx].sort(),
     }));
   };
+
+  const setWeekdayShift = (idx: number, timeIn: string, timeOut: string) => {
+    setForm((prev) => {
+      const nextMap: DailyScheduleMap = { ...(prev.dailySchedules ?? {}) };
+      if (timeIn === prev.regularTimeIn && timeOut === prev.regularTimeOut) {
+        delete nextMap[String(idx)];
+      } else {
+        nextMap[String(idx)] = { timeIn, timeOut };
+      }
+      return {
+        ...prev,
+        restDays: prev.restDays.filter((d) => d !== idx),
+        dailySchedules: nextMap,
+      };
+    });
+  };
+
+  const clearWeekdayShift = (idx: number) => {
+    setForm((prev) => {
+      const nextMap: DailyScheduleMap = { ...(prev.dailySchedules ?? {}) };
+      delete nextMap[String(idx)];
+      return { ...prev, dailySchedules: nextMap };
+    });
+  };
+
+  const customDayCount = Object.keys(form.dailySchedules ?? {}).length;
 
   const handleSaveSchedule = async () => {
     setError(null);
@@ -167,19 +210,44 @@ export function SettingsView({
 
       {/* Work Schedule & Overtime Rules */}
       <section className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-6">
-        <div>
-          <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
-            Work Schedule &amp; Overtime Rules
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Changes apply across Dashboard, Attendance Processor, Records, and Cutoff Reports.
-          </p>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="font-display text-base font-semibold text-slate-900 dark:text-white">
+              Work Schedule &amp; Overtime Rules
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Set your default shift and customize individual weekdays when your schedule varies across the week (e.g. 8:00 AM – 6:30 PM and 10:30 AM – 9:00 PM).
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {SHIFT_PRESETS.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                onClick={() =>
+                  setForm((p) => ({
+                    ...p,
+                    regularTimeIn: preset.timeIn,
+                    regularTimeOut: preset.timeOut,
+                  }))
+                }
+                className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                  form.regularTimeIn === preset.timeIn && form.regularTimeOut === preset.timeOut
+                    ? 'bg-teal-700 border-teal-700 text-white'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-              Regular Time In
+              Default Time In
             </span>
             <input
               type="time"
@@ -191,7 +259,7 @@ export function SettingsView({
 
           <label className="block space-y-1.5">
             <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-              Regular Time Out
+              Default Time Out
             </span>
             <input
               type="time"
@@ -262,29 +330,144 @@ export function SettingsView({
           </label>
         </div>
 
-        {/* Rest Days */}
-        <div className="space-y-2">
-          <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-            Weekly Rest Days
-          </span>
-          <div className="flex flex-wrap gap-2">
-            {WEEKDAYS.map((d) => {
-              const active = form.restDays.includes(d.idx);
-              return (
-                <button
-                  key={d.idx}
-                  type="button"
-                  onClick={() => toggleRestDay(d.idx)}
-                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-teal-700 border-teal-700 text-white'
-                      : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {d.label}
-                </button>
-              );
-            })}
+        {/* Flexible Weekly Schedule (Per-Day Time In / Time Out & Rest Days) */}
+        <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                Flexible Weekly Schedule (Per-Day Shifts &amp; Rest Days)
+              </h4>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Days without a custom shift follow your default ({formatHHmmDisplay(form.regularTimeIn)} – {formatHHmmDisplay(form.regularTimeOut)}). You can still override individual dates in Logs.
+              </p>
+            </div>
+            {customDayCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setForm((p) => ({ ...p, dailySchedules: {} }))}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset all days to default</span>
+              </button>
+            )}
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-slate-500 dark:text-slate-400">
+                  <th className="py-2.5 px-3 font-medium">Day</th>
+                  <th className="py-2.5 px-3 font-medium">Type</th>
+                  <th className="py-2.5 px-3 font-medium">Time In</th>
+                  <th className="py-2.5 px-3 font-medium">Time Out</th>
+                  <th className="py-2.5 px-3 font-medium text-right">Quick Presets</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {WEEKDAYS.map((d) => {
+                  const isRest = form.restDays.includes(d.idx);
+                  const custom = form.dailySchedules?.[String(d.idx)];
+                  const effIn = custom?.timeIn ?? form.regularTimeIn;
+                  const effOut = custom?.timeOut ?? form.regularTimeOut;
+
+                  return (
+                    <tr
+                      key={d.idx}
+                      className={isRest ? 'bg-slate-50/60 dark:bg-slate-950/35' : ''}
+                    >
+                      <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {d.label}
+                        {custom && !isRest && (
+                          <span className="ml-2 text-[11px] font-normal text-teal-700 dark:text-teal-400">
+                            Custom
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleRestDay(d.idx)}
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-medium cursor-pointer ${
+                            isRest
+                              ? 'bg-sky-700 border-sky-700 text-white'
+                              : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {isRest ? 'Rest Day' : 'Workday'}
+                        </button>
+                      </td>
+                      <td className="py-2 px-3">
+                        {isRest ? (
+                          <span className="text-slate-400 dark:text-slate-500">—</span>
+                        ) : (
+                          <input
+                            type="time"
+                            value={effIn}
+                            onChange={(e) => setWeekdayShift(d.idx, e.target.value, effOut)}
+                            className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums"
+                          />
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        {isRest ? (
+                          <span className="text-slate-400 dark:text-slate-500">—</span>
+                        ) : (
+                          <input
+                            type="time"
+                            value={effOut}
+                            onChange={(e) => setWeekdayShift(d.idx, effIn, e.target.value)}
+                            className="px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs tabular-nums"
+                          />
+                        )}
+                      </td>
+                      <td className="py-2 px-3 text-right whitespace-nowrap">
+                        {isRest ? (
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                            Off-day (RDOT if worked)
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setWeekdayShift(d.idx, '08:00', '18:30')}
+                              className={`px-2 py-1 rounded border text-[11px] font-mono cursor-pointer ${
+                                effIn === '08:00' && effOut === '18:30'
+                                  ? 'bg-teal-700 border-teal-700 text-white'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              8:00–6:30
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setWeekdayShift(d.idx, '10:30', '21:00')}
+                              className={`px-2 py-1 rounded border text-[11px] font-mono cursor-pointer ${
+                                effIn === '10:30' && effOut === '21:00'
+                                  ? 'bg-teal-700 border-teal-700 text-white'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              10:30–9:00
+                            </button>
+                            {custom && (
+                              <button
+                                type="button"
+                                onClick={() => clearWeekdayShift(d.idx)}
+                                title="Reset to default shift"
+                                className="p-1 rounded text-slate-500 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         </div>
 

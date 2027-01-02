@@ -1,6 +1,7 @@
-import { relations } from 'drizzle-orm';
+import { relations, sql } from 'drizzle-orm';
 import {
   boolean,
+  check,
   index,
   integer,
   pgTable,
@@ -10,15 +11,31 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
-export const users = pgTable('users', {
-  id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(),
-  email: text('email').notNull(),
-  username: text('username').notNull(),
-  displayName: text('display_name'),
-  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
-  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
-});
+export const users = pgTable(
+  'users',
+  {
+    id: serial('id').primaryKey(),
+    uid: text('uid').notNull().unique(),
+    email: text('email').notNull(),
+    username: text('username').notNull(),
+    displayName: text('display_name'),
+    employeeCode: text('employee_code'),
+    department: text('department'),
+    position: text('position'),
+    supervisorName: text('supervisor_name'),
+    employmentStatus: text('employment_status').notNull().default('active'), // active | probationary | contract | on_leave | inactive
+    hireDate: text('hire_date'), // YYYY-MM-DD
+    role: text('role').notNull().default('user'), // 'user' | 'admin'
+    isSuspended: boolean('is_suspended').notNull().default(false),
+    lastLoginAt: timestamp('last_login_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('users_username_idx').on(table.username),
+    index('users_department_idx').on(table.department),
+  ],
+);
 
 export const workSchedules = pgTable('work_schedules', {
   id: serial('id').primaryKey(),
@@ -37,6 +54,7 @@ export const workSchedules = pgTable('work_schedules', {
   enableAfterScheduleOt: boolean('enable_after_schedule_ot').notNull().default(true),
   restDayMaxOtMinutes: integer('rest_day_max_ot_minutes').notNull().default(480),
   restDays: text('rest_days').notNull().default('0,6'),
+  dailySchedules: text('daily_schedules'), // JSON map: { "0": { timeIn, timeOut }, ... }
   overnightCutoffHour: integer('overnight_cutoff_hour').notNull().default(6),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
@@ -55,11 +73,23 @@ export const cutoffPeriods = pgTable(
     label: text('label').notNull(),
     startDate: text('start_date').notNull(), // YYYY-MM-DD
     endDate: text('end_date').notNull(), // YYYY-MM-DD
+    isLocked: boolean('is_locked').notNull().default(false),
+    lockedAt: timestamp('locked_at', { withTimezone: true }),
+    lockedByUserId: integer('locked_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    lockReason: text('lock_reason'),
+    unlockedAt: timestamp('unlocked_at', { withTimezone: true }),
+    unlockedByUserId: integer('unlocked_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    unlockReason: text('unlock_reason'),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [
     uniqueIndex('cutoff_periods_user_ymh_idx').on(table.userId, table.year, table.month, table.half),
+    index('cutoff_periods_locked_idx').on(table.isLocked),
   ],
 );
 
@@ -124,6 +154,10 @@ export const attendanceRecords = pgTable(
   (table) => [
     uniqueIndex('attendance_records_user_date_idx').on(table.userId, table.workDate),
     index('attendance_records_cutoff_idx').on(table.userId, table.cutoffPeriodId),
+    check(
+      'attendance_records_non_negative_minutes_chk',
+      sql`${table.workingMinutes} >= 0 AND ${table.regularMinutes} >= 0 AND ${table.validOvertimeMinutes} >= 0 AND ${table.beforeScheduleOtMinutes} >= 0 AND ${table.afterScheduleOtMinutes} >= 0 AND ${table.restDayMinutes} >= 0 AND ${table.invalidOvertimeMinutes} >= 0 AND ${table.undertimeMinutes} >= 0 AND ${table.earlyOutMinutes} >= 0 AND ${table.lateMinutes} >= 0`,
+    ),
   ],
 );
 
@@ -146,6 +180,33 @@ export const rawAttendanceLogs = pgTable(
   (table) => [
     index('raw_logs_user_record_idx').on(table.userId, table.attendanceRecordId),
     index('raw_logs_parsed_idx').on(table.userId, table.parsedIso),
+  ],
+);
+
+export const attendanceRevisions = pgTable(
+  'attendance_revisions',
+  {
+    id: serial('id').primaryKey(),
+    attendanceRecordId: integer('attendance_record_id').references(() => attendanceRecords.id, {
+      onDelete: 'set null',
+    }),
+    targetUserId: integer('target_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    workDate: text('work_date').notNull(),
+    action: text('action').notNull(), // created | updated | deleted | recalculated | admin_updated | admin_deleted | restored
+    actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    actorEmail: text('actor_email').notNull(),
+    actorRole: text('actor_role').notNull().default('user'), // user | admin | system
+    previousValues: text('previous_values'), // JSON snapshot before modification
+    newValues: text('new_values'), // JSON snapshot after modification
+    reason: text('reason'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('attendance_revisions_target_created_idx').on(table.targetUserId, table.createdAt),
+    index('attendance_revisions_record_created_idx').on(table.attendanceRecordId, table.createdAt),
+    index('attendance_revisions_target_date_idx').on(table.targetUserId, table.workDate),
   ],
 );
 
@@ -176,6 +237,7 @@ export const cfsCredentials = pgTable('cfs_credentials', {
   cfsPasswordEnc: text('cfs_password_enc').notNull(),
   cfsUsernameHint: text('cfs_username_hint').notNull(),
   bioId: text('bio_id').notNull(),
+  keyVersion: text('key_version').notNull().default('v1'),
   connectionStatus: text('connection_status').notNull().default('untested'),
   lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
   lastRetrievalAt: timestamp('last_retrieval_at', { withTimezone: true }),
@@ -183,6 +245,133 @@ export const cfsCredentials = pgTable('cfs_credentials', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const adminAuditLogs = pgTable(
+  'admin_audit_logs',
+  {
+    id: serial('id').primaryKey(),
+    actorUserId: integer('actor_user_id').references(() => users.id, { onDelete: 'set null' }),
+    actorEmail: text('actor_email').notNull(),
+    action: text('action').notNull(),
+    targetType: text('target_type').notNull(), // user | attendance | schedule | cutoff | backup | security | system
+    targetId: text('target_id'),
+    summary: text('summary').notNull(),
+    metadata: text('metadata'), // JSON details (never contains secrets/passwords)
+    ipAddress: text('ip_address'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('admin_audit_logs_created_idx').on(table.createdAt),
+    index('admin_audit_logs_actor_idx').on(table.actorUserId),
+    index('admin_audit_logs_action_idx').on(table.action),
+  ],
+);
+
+export const databaseBackups = pgTable(
+  'database_backups',
+  {
+    id: serial('id').primaryKey(),
+    fileName: text('file_name').notNull(),
+    storageType: text('storage_type').notNull().default('local_encrypted'),
+    triggerType: text('trigger_type').notNull().default('manual'), // manual | scheduled | pre_restore
+    status: text('status').notNull().default('completed'), // completed | verified | failed
+    sha256Checksum: text('sha256_checksum').notNull(),
+    sizeBytes: integer('size_bytes').notNull().default(0),
+    tableCounts: text('table_counts'), // JSON summary of row counts
+    createdByUserId: integer('created_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    createdByEmail: text('created_by_email').notNull(),
+    notes: text('notes'),
+    verifiedAt: timestamp('verified_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('database_backups_created_idx').on(table.createdAt)],
+);
+
+export const attendanceAnomalies = pgTable(
+  'attendance_anomalies',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    attendanceRecordId: integer('attendance_record_id')
+      .references(() => attendanceRecords.id, { onDelete: 'cascade' })
+      .notNull(),
+    anomalyCode: text('anomaly_code').notNull(), // missing_time_in | missing_time_out | duplicate_punches | unusually_long_shift | unexpected_overnight | suspicious_ot | invalid_time_range | conflicting_schedule | uncertain_rest_day
+    status: text('status').notNull().default('open'), // open | resolved | dismissed
+    resolvedByUserId: integer('resolved_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    resolvedByEmail: text('resolved_by_email'),
+    resolutionNote: text('resolution_note'),
+    resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('attendance_anomalies_record_code_idx').on(
+      table.attendanceRecordId,
+      table.anomalyCode,
+    ),
+    index('attendance_anomalies_user_status_idx').on(table.userId, table.status),
+  ],
+);
+
+export const exportHistory = pgTable(
+  'export_history',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    generatedByUserId: integer('generated_by_user_id').references(() => users.id, {
+      onDelete: 'set null',
+    }),
+    generatedByEmail: text('generated_by_email').notNull(),
+    exportType: text('export_type').notNull(), // cutoff_excel | ot_form | rdot_form | audit_excel
+    fileName: text('file_name').notNull(),
+    cutoffPeriodId: integer('cutoff_period_id').references(() => cutoffPeriods.id, {
+      onDelete: 'set null',
+    }),
+    cutoffLabel: text('cutoff_label'),
+    dateRangeStart: text('date_range_start'),
+    dateRangeEnd: text('date_range_end'),
+    recordCount: integer('record_count').notNull().default(0),
+    totalMinutes: integer('total_minutes').notNull().default(0),
+    status: text('status').notNull().default('completed'), // completed | failed
+    metadata: text('metadata'), // JSON summary (e.g., year/month/half/filters)
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('export_history_user_created_idx').on(table.userId, table.createdAt),
+    index('export_history_type_created_idx').on(table.exportType, table.createdAt),
+  ],
+);
+
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    category: text('category').notNull(), // incomplete_attendance | import_failed | cutoff_deadline | account_change | cutoff_lock | system
+    severity: text('severity').notNull().default('info'), // info | warning | critical
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    actionTarget: text('action_target'), // anomalies | records | reports | cfs | settings | account
+    dedupeKey: text('dedupe_key'),
+    isRead: boolean('is_read').notNull().default(false),
+    readAt: timestamp('read_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('notifications_user_read_created_idx').on(table.userId, table.isRead, table.createdAt),
+    uniqueIndex('notifications_user_dedupe_idx').on(table.userId, table.dedupeKey),
+  ],
+);
 
 export const usersRelations = relations(users, ({ one, many }) => ({
   workSchedule: one(workSchedules, { fields: [users.id], references: [workSchedules.userId] }),
@@ -192,6 +381,11 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   rawLogs: many(rawAttendanceLogs),
   cutoffPeriods: many(cutoffPeriods),
   importHistory: many(importHistory),
+  adminAuditLogs: many(adminAuditLogs),
+  revisions: many(attendanceRevisions),
+  anomalies: many(attendanceAnomalies),
+  exports: many(exportHistory),
+  notifications: many(notifications),
 }));
 
 export const attendanceRecordsRelations = relations(attendanceRecords, ({ one, many }) => ({
@@ -201,6 +395,7 @@ export const attendanceRecordsRelations = relations(attendanceRecords, ({ one, m
     references: [cutoffPeriods.id],
   }),
   rawLogs: many(rawAttendanceLogs),
+  revisions: many(attendanceRevisions),
 }));
 
 export const rawAttendanceLogsRelations = relations(rawAttendanceLogs, ({ one }) => ({
@@ -213,4 +408,16 @@ export const rawAttendanceLogsRelations = relations(rawAttendanceLogs, ({ one })
     fields: [rawAttendanceLogs.importId],
     references: [importHistory.id],
   }),
+}));
+
+export const attendanceRevisionsRelations = relations(attendanceRevisions, ({ one }) => ({
+  targetUser: one(users, { fields: [attendanceRevisions.targetUserId], references: [users.id] }),
+  attendanceRecord: one(attendanceRecords, {
+    fields: [attendanceRevisions.attendanceRecordId],
+    references: [attendanceRecords.id],
+  }),
+}));
+
+export const adminAuditLogsRelations = relations(adminAuditLogs, ({ one }) => ({
+  actor: one(users, { fields: [adminAuditLogs.actorUserId], references: [users.id] }),
 }));

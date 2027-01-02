@@ -41,6 +41,49 @@ function cellValueToPrimitive(value: ExcelJS.CellValue): string | number | Date 
   return String(value);
 }
 
+const FORMULA_TRIGGER_RE = /^[\t\r ]*[=+\-@]/;
+
+/**
+ * Neutralizes spreadsheet formula injection (CSV/Excel DDE & formula execution)
+ * by prefixing untrusted text that starts with =, +, -, @, tab, or CR with a single quote.
+ * Numeric values remain real numbers.
+ */
+export function sanitizeExcelCell<T extends string | number>(value: T): T {
+  if (typeof value !== 'string') return value;
+  if (FORMULA_TRIGGER_RE.test(value)) {
+    return `'${value}` as T;
+  }
+  return value;
+}
+
+function validateSpreadsheetBuffer(buffer: Buffer, isCsv: boolean): void {
+  if (!buffer || buffer.length === 0) {
+    throw new Error(isCsv ? 'Invalid CSV file: file is empty.' : 'Invalid Excel file: file is empty.');
+  }
+  if (isCsv) {
+    // Reject binary payloads masquerading as CSV
+    const sampleLen = Math.min(buffer.length, 4096);
+    for (let i = 0; i < sampleLen; i++) {
+      if (buffer[i] === 0x00) {
+        throw new Error('Invalid CSV file: binary content detected.');
+      }
+    }
+    return;
+  }
+
+  // .xlsx is an OOXML ZIP archive starting with PK\x03\x04 (or empty/spanned ZIP header)
+  const hasZipMagic =
+    buffer.length >= 4 &&
+    buffer[0] === 0x50 &&
+    buffer[1] === 0x4b &&
+    (buffer[2] === 0x03 || buffer[2] === 0x05 || buffer[2] === 0x07) &&
+    (buffer[3] === 0x04 || buffer[3] === 0x06 || buffer[3] === 0x08);
+
+  if (!hasZipMagic) {
+    throw new Error('Invalid Excel file: file signature does not match a valid .xlsx workbook.');
+  }
+}
+
 /**
  * Extracts attendance timestamps from .xlsx or .csv buffers using ExcelJS.
  * Handles single datetime columns, separate Date + Time columns, and Excel Date objects.
@@ -50,7 +93,10 @@ export async function parseSpreadsheetBuffer(
   fileName: string,
 ): Promise<{ parsed: ParsedTimestamp[]; invalidRows: string[]; sheetName: string }> {
   const lower = fileName.toLowerCase();
-  if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
+  const isCsv = lower.endsWith('.csv') || lower.endsWith('.txt');
+  validateSpreadsheetBuffer(buffer, isCsv);
+
+  if (isCsv) {
     const text = buffer.toString('utf8');
     const { parsed, invalidLines } = extractTimestampsFromRawText(text);
     return { parsed, invalidRows: invalidLines, sheetName: 'CSV' };
@@ -210,7 +256,7 @@ export async function buildWorkbookFromRows(
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet(sheetName);
   for (const row of rows) {
-    ws.addRow(row);
+    ws.addRow(row.map((cell) => sanitizeExcelCell(cell)));
   }
   const out = await wb.xlsx.writeBuffer();
   return Buffer.from(out);
